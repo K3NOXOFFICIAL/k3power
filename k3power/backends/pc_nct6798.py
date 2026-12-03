@@ -1,0 +1,296 @@
+"""nct6798 SmartFan IV backend. Programs the hardware curves; never writes pwmN_enable."""
+
+from .. import core, cpu, hwmon, profiles
+from ..core import Failed, Refused
+
+CHIP = "nct6798"
+HEADERS = range(1, 8)
+POINTS = range(1, 6)
+WRITABLE = {"temp_sel", "step_up_time", "step_down_time"} | {
+    f"auto_point{m}_{k}" for m in POINTS for k in ("temp", "pwm")}
+DEFAULT_CONFIG = {"chip": CHIP, "roles": {"2": "case", "4": "cpu", "7": "pump"},
+                  "ignore": [1, 3, 5, 6], "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
+
+
+def config_path():
+    return core.config_dir() / "pc.json"
+
+
+def snapshot_path():
+    return core.state_dir() / f"stock-{CHIP}.json"
+
+
+def state_path():
+    return core.state_dir() / "state.json"
+
+
+def curve_at(points, temp_c):
+    """Duty at temp_c for [(millidegrees, pwm)] points, linear between points."""
+    t = temp_c * 1000
+    if t <= points[0][0]:
+        return points[0][1]
+    for (t0, p0), (t1, p1) in zip(points, points[1:]):
+        if t0 <= t < t1:
+            return p0 + (p1 - p0) * (t - t0) / (t1 - t0)
+    return points[-1][1]
+
+
+def order_writes(cur, new, source_hotter):
+    """Write order for one header (I8): no transient with low pwm at a high temp.
+
+    Three phases: (1) raise pwms; a point whose temp moves goes to 255 first,
+    (2) move temps, (3) lower pwms to their final values. Phase 1 only raises, so the
+    curve stays >= the old one; while temps move, every moving point sits at 255;
+    phase 3 runs on the new temps with every point >= its new value. The plain
+    "temps then pwms / pwms then temps" rule dips between points on header 4.
+    """
+    pre, post = [], []
+    for attr in ("step_up_time", "step_down_time"):
+        if cur[attr] != new[attr]:
+            pre.append((attr, new[attr]))
+    if cur["temp_sel"] != new["temp_sel"]:
+        # A hotter-reading source only makes fans spin earlier, so it is safe first.
+        (pre if source_hotter else post).append(("temp_sel", new["temp_sel"]))
+    old_pts, new_pts = cur["points"], new["points"]
+    up = [m for m in POINTS if new_pts[m - 1][0] > old_pts[m - 1][0]]
+    down = [m for m in POINTS if new_pts[m - 1][0] < old_pts[m - 1][0]]
+    # Raised temps top-down, lowered temps bottom-up: temps stay monotonic at every step.
+    temp_writes = [(f"auto_point{m}_temp", new_pts[m - 1][0]) for m in [*reversed(up), *down]]
+    raises, lowers = [], []
+    for m in POINTS:
+        old_p, new_p, attr = old_pts[m - 1][1], new_pts[m - 1][1], f"auto_point{m}_pwm"
+        if m in up or m in down:
+            if old_p != 255:
+                raises.append((attr, 255))
+            if new_p != 255:
+                lowers.append((attr, new_p))
+        elif new_p > old_p:
+            raises.append((attr, new_p))
+        elif new_p < old_p:
+            lowers.append((attr, new_p))
+    return pre + raises + temp_writes + lowers + post
+
+
+def _old_value(cur, attr):
+    if attr.startswith("auto_point"):
+        m, kind = int(attr[10]), attr.rsplit("_", 1)[1]
+        return cur["points"][m - 1][0 if kind == "temp" else 1]
+    return cur[attr]
+
+
+@core.register
+class PcNct6798(core.Backend):
+    name = "pc_nct6798"
+
+    @classmethod
+    def probe(cls, root):
+        return hwmon.find_chip(root, CHIP) is not None
+
+    def __init__(self, root="/", io=None, gpu_reader=None, out=print):
+        self.root = root
+        self.io = io or hwmon.SysIO()
+        self.chip = hwmon.find_chip(root, CHIP)
+        if self.chip is None:
+            raise Refused(f"no {CHIP} hwmon under {root}")
+        self.gpu_reader = gpu_reader or (core.read_gpus if str(root) == "/" else list)
+        self.out = out
+        self.config = core.load_json(config_path()) or DEFAULT_CONFIG
+        self.ignore = {int(n) for n in self.config.get("ignore", [])}
+        self.roles = {int(n): r for n, r in self.config.get("roles", {}).items()
+                      if int(n) not in self.ignore}
+        self._restoring = set()
+
+    def _p(self, n, attr=""):
+        return self.chip / (f"pwm{n}_{attr}" if attr else f"pwm{n}")
+
+    def _try_int(self, path):
+        try:
+            return self.io.read_int(path)
+        except (OSError, ValueError):
+            return None
+
+    def read_header(self, n):
+        r = lambda attr: self.io.read_int(self._p(n, attr))  # noqa: E731
+        return {"enable": r("enable"), "mode": r("mode"), "temp_sel": r("temp_sel"),
+                "step_up_time": r("step_up_time"), "step_down_time": r("step_down_time"),
+                "points": [[r(f"auto_point{m}_temp"), r(f"auto_point{m}_pwm")] for m in POINTS]}
+
+    def _write(self, n, attr, value):
+        """The only write path. Enforces the hard stops, then reads back (I6)."""
+        if attr not in WRITABLE:
+            raise Refused(f"hard stop: pwm{n}_{attr} is never written by k3power")
+        if n in self.ignore or n not in (set(self.roles) | self._restoring):
+            raise Refused(f"hard stop: header {n} is not managed")
+        path = self._p(n, attr)
+        self.io.write(path, value)
+        got = self.io.read_int(path)
+        if got != value:
+            raise Failed(f"readback mismatch, read {got}")
+
+    # -- source and planning --
+
+    def _source(self):
+        labels = hwmon.temp_labels(self.io, self.chip)
+        tried = []
+        for key in ("source", "source_fallback"):
+            label = self.config.get(key)
+            if not label:
+                continue
+            n = labels.get(label)
+            if n is None:
+                tried.append(f"{label!r} missing")
+                continue
+            temp_c = hwmon.read_temp_c(self.io, self.chip, n)
+            try:
+                profiles.check_source(temp_c)
+            except profiles.InvariantError as e:
+                tried.append(f"{label!r} {e}")
+                continue
+            return label, n, temp_c
+        raise profiles.InvariantError("I4", "no plausible temp source: " + "; ".join(tried))
+
+    def _targets(self, profile):
+        if profile not in profiles.PROFILES:
+            raise Refused(f"unknown profile {profile!r}")
+        spec = profiles.PROFILES[profile]
+        _, sel, _ = self._source()
+        targets = {}
+        for n, role in sorted(self.roles.items()):
+            pts = profiles.curve(profile, role)
+            profiles.validate(role, pts)
+            targets[n] = {"temp_sel": sel, "step_up_time": spec["step_up"],
+                          "step_down_time": spec["step_down"],
+                          "points": [[t * 1000, p] for t, p in pts]}
+        return targets
+
+    def _plan(self, targets):
+        temps = hwmon.read_all_temps(self.io, self.chip)
+        plan = []
+        for n, new in sorted(targets.items()):
+            cur = self.read_header(n)
+            hotter = temps.get(new["temp_sel"], 0) >= temps.get(cur["temp_sel"], 0)
+            plan += [(n, attr, value, _old_value(cur, attr))
+                     for attr, value in order_writes(cur, new, hotter)]
+        return plan
+
+    def _execute(self, plan):
+        for n, attr, value, _ in plan:
+            try:
+                self._write(n, attr, value)
+            except (OSError, ValueError, Failed) as e:
+                raise Failed(f"pwm{n}_{attr}={value} ({e})") from e
+
+    def _print_plan(self, plan):
+        for n in sorted({p[0] for p in plan}):
+            self.out(f"header {n} ({self.roles.get(n, '?')}):")
+            for _, attr, value, old in (p for p in plan if p[0] == n):
+                self.out(f"  pwm{n}_{attr}: {old} -> {value}")
+
+    # -- snapshot (I5) --
+
+    def _managed(self):
+        return bool((core.load_json(state_path()) or {}).get("managed"))
+
+    def _take_snapshot(self):
+        snap = {"chip": CHIP, "headers": {str(n): self.read_header(n) for n in sorted(self.roles)}}
+        core.save_json(snapshot_path(), snap)
+        return snap
+
+    def _ensure_snapshot(self, headers):
+        if not self._managed():
+            return self._take_snapshot()
+        snap = core.load_json(snapshot_path())
+        if snap is None:
+            raise Refused("I5: state says managed but no snapshot exists; refusing to save non-stock curves")
+        missing = sorted(n for n in headers if str(n) not in snap["headers"])
+        if missing:
+            raise Refused(f"I5: headers {missing} are not in the snapshot; run restore first")
+        return snap
+
+    def snapshot(self):
+        if self._managed():
+            raise Refused("I5: curves are managed by k3power; restore before a new snapshot")
+        self._take_snapshot()
+        self.out(f"OK: snapshot saved to {snapshot_path()}")
+        return 0
+
+    def _restore_from(self, snap):
+        targets = {int(n): {k: h[k] for k in ("temp_sel", "step_up_time", "step_down_time", "points")}
+                   for n, h in snap["headers"].items() if int(n) not in self.ignore}
+        self._restoring = set(targets)
+        try:
+            self._execute(self._plan(targets))
+        finally:
+            self._restoring = set()
+        core.save_json(state_path(), {"managed": False, "profile": "stock"})
+
+    # -- commands --
+
+    def apply(self, profile, dry_run=False):
+        plan = self._plan(self._targets(profile))
+        if dry_run:
+            self._print_plan(plan)
+            self.out(f"dry-run {profile}: {len(plan)} writes planned, nothing written")
+            return 0
+        if not plan:
+            self.out(f"already applied: {profile}")
+            return 0
+        snap = self._ensure_snapshot({p[0] for p in plan})
+        core.save_json(state_path(), {"managed": True, "profile": profile})
+        try:
+            self._execute(plan)
+        except Failed as e:
+            self.out(f"FAIL: {e}")
+            try:
+                self._restore_from(snap)
+            except Failed as e2:
+                self.out(f"FAIL: restore {e2}")
+                return 1
+            self.out("restored snapshot")
+            return 1
+        self.out(f"OK: applied {profile} ({len(plan)} writes)")
+        return 0
+
+    def restore(self):
+        snap = core.load_json(snapshot_path())
+        if snap is None:
+            raise Refused("no snapshot to restore")
+        self._restore_from(snap)
+        self.out("OK: restored snapshot")
+        return 0
+
+    def status(self):
+        labels = hwmon.temp_labels(self.io, self.chip)
+        by_index = {n: label for label, n in labels.items()}
+        temps = hwmon.read_all_temps(self.io, self.chip)
+        state = core.load_json(state_path()) or {}
+        fans = []
+        for n in HEADERS:
+            h = self.read_header(n)
+            fans.append({
+                "n": n, "role": self.roles.get(n, "ignored" if n in self.ignore else None),
+                "rpm": self._try_int(self.chip / f"fan{n}_input"),
+                "pwm": self._try_int(self._p(n)), "enable": h["enable"],
+                "temp_sel": h["temp_sel"], "source_label": by_index.get(h["temp_sel"]),
+                "points": [[t / 1000, p] for t, p in h["points"]],
+            })
+        src = self.config.get("source")
+        src_n = labels.get(src)
+        return {
+            "host": core.hostname(), "backend": self.name, "chip": str(self.chip),
+            "managed": bool(state.get("managed")), "profile": state.get("profile"),
+            "fans": fans,
+            "temps": {"source": {"label": src, "index": src_n, "c": temps.get(src_n)},
+                      "coretemp_package_c": self._coretemp(), "gpus": self.gpu_reader()},
+            "cpu": cpu.read_cpu(self.root),
+        }
+
+    def _coretemp(self):
+        chip = hwmon.find_chip(self.root, "coretemp")
+        if chip is None:
+            return None
+        n = hwmon.temp_labels(self.io, chip).get("Package id 0", 1)
+        try:
+            return hwmon.read_temp_c(self.io, chip, n)
+        except (OSError, ValueError):
+            return None

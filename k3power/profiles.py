@@ -1,0 +1,84 @@
+"""Role curves, the profile table and the safety validator (invariants I1..I4)."""
+
+from .core import Refused
+
+ROLE_FLOORS = {"pump": 140, "cpu": 64, "case": 51}
+STRICT_FLOOR = max(ROLE_FLOORS.values())  # unknown roles get the strictest floor
+SOURCE_RANGE_C = (15, 110)
+FLAT_TEMPS = (35, 50, 60, 68, 75)
+
+
+def flat(pwm):
+    """Constant-speed curve: the loop pump runs at one pwm at every temp."""
+    return [(t, pwm) for t in FLAT_TEMPS]
+
+
+PROFILES = {
+    "quiet": {"step_up": 1000, "step_down": 4000, "curves": {
+        "pump": flat(153),
+        "cpu": [(35, 64), (50, 90), (62, 140), (70, 205), (78, 255)],
+        "case": [(35, 51), (50, 64), (62, 102), (70, 165), (78, 255)],
+    }},
+    "balanced": {"step_up": 500, "step_down": 3000, "curves": {
+        "pump": flat(191),
+        "cpu": [(35, 89), (50, 115), (60, 165), (68, 215), (75, 255)],
+        "case": [(35, 64), (50, 89), (60, 128), (68, 190), (75, 255)],
+    }},
+    "performance": {"step_up": 0, "step_down": 1000, "curves": {
+        "pump": flat(255),
+        "cpu": [(35, 128), (50, 166), (60, 204), (68, 242), (72, 255)],
+        "case": [(35, 102), (50, 140), (60, 178), (68, 230), (72, 255)],
+    }},
+}
+
+
+class InvariantError(ValueError):
+    def __init__(self, invariant, message):
+        self.invariant = invariant
+        super().__init__(f"{invariant}: {message}")
+
+
+def curve(profile, role):
+    try:
+        return PROFILES[profile]["curves"][role]
+    except KeyError:
+        raise Refused(f"no {profile!r} curve for role {role!r}") from None
+
+
+def check_source(temp_c):
+    lo, hi = SOURCE_RANGE_C
+    if not lo <= temp_c <= hi:
+        raise InvariantError("I4", f"source reads {temp_c:g} C, outside {lo}..{hi} C")
+
+
+def validate(role, points, source_c=None):
+    """Raise InvariantError naming the first broken invariant. points: [(temp C, pwm)]."""
+    if len(points) != 5:
+        raise InvariantError("I1", f"need 5 points, got {len(points)}")
+    temps = [t for t, _ in points]
+    pwms = [p for _, p in points]
+    if any(b <= a for a, b in zip(temps, temps[1:])):
+        raise InvariantError("I1", f"temps not strictly increasing: {temps}")
+    if any(b < a for a, b in zip(pwms, pwms[1:])):
+        raise InvariantError("I1", f"pwm decreases: {pwms}")
+    if any(not 0 <= p <= 255 for p in pwms):
+        raise InvariantError("I1", f"pwm outside 0..255: {pwms}")
+    if any(not 0 <= t <= 100 for t in temps):
+        raise InvariantError("I1", f"temp outside 0..100 C: {temps}")
+    floor = ROLE_FLOORS.get(role, STRICT_FLOOR)
+    if any(p < floor for p in pwms):
+        raise InvariantError("I2", f"{role} pwm below floor {floor}: {pwms}")
+    if role == "pump":
+        if len(set(pwms)) != 1:
+            raise InvariantError("I3", f"pump must be flat (all 5 pwm equal): {pwms}")
+        if source_c is not None:
+            check_source(source_c)
+        return
+    hot_c, hot_pwm = (75, 150) if role == "case" else (70, 204)
+    cold = [(t, p) for t, p in points if t >= hot_c and p < hot_pwm]
+    if cold:
+        raise InvariantError("I3", f"{role} needs pwm >= {hot_pwm} at >= {hot_c} C: {cold}")
+    if pwms[-1] != 255 or temps[-1] > 80:
+        raise InvariantError("I3", f"last point must be 255 at <= 80 C, got {temps[-1]}:{pwms[-1]}")
+    if source_c is not None:
+        check_source(source_c)

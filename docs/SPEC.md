@@ -14,7 +14,7 @@ Python 3.14 stdlib only. No pip deps. Tests use `unittest` (no pytest installed)
 - udev rule `/etc/udev/rules.d/60-fan-control.rules` does `chmod a+w /sys%p/pwm*`. So all `pwm*` files (incl. `pwmN_auto_pointM_{pwm,temp}`, `_temp_sel`, `_step_up_time`, `_step_down_time`) are writable by user without root. A same-value write to `pwm3_auto_point1_pwm` was tested OK.
 - Curves are 5 points: `pwmN_auto_pointM_temp` (millidegrees C, e.g. 45000) and `pwmN_auto_pointM_pwm` (0-255).
 - Headers 1, 5, 6: rpm 0, flat curve 255. Nothing connected. LEAVE UNTOUCHED.
-- Header 7: rpm 4470 at pwm 255, curve flat 255 at all temps (p1=0C/255). **Main noise source.** Probably the AIO pump header. Never stall it.
+- Header 7: rpm 4470 at pwm 255, curve flat 255 at all temps (p1=0C/255). **Main noise source.** Pump of Keno's custom water loop (2026-12-03): constant speed, never stall it. Radiator fans are headers 2 and 4.
 - Header 4: rpm ~3068 at pwm 136; curve 20C/51 45C/102 65C/178 70C/255 125C/255.
 - Header 2: rpm ~1553 at pwm 178; curve 20C/153 45C/178 60C/216 70C/255 125C/255 (60% minimum).
 - Header 3: rpm 0, curve 40C/91 65C/140 75C/165 88C/255 (step_up 8000, step_down 2000). Nothing connected. Leave untouched.
@@ -56,7 +56,7 @@ Config file `~/.config/k3power/pc.json` (created by `k3power init`, never overwr
 ## Profiles (5 points each; `temp C : pwm`)
 | role | quiet | balanced | performance |
 |---|---|---|---|
-| pump | 35:140 55:153 65:190 72:230 78:255 | 35:153 50:179 60:204 68:230 75:255 | 5 x 255 (flat, same as stock) |
+| pump | flat 153 (60%) | flat 191 (75%) | flat 255 |
 | cpu | 35:64 50:90 62:140 70:205 78:255 | 35:89 50:115 60:165 68:215 75:255 | 35:128 50:166 60:204 68:242 72:255 |
 | case | 35:51 50:64 62:102 70:165 78:255 | 35:64 50:89 60:128 68:190 75:255 | 35:102 50:140 60:178 68:230 72:255 |
 Also set per managed header: `step_down_time` quiet 4000 / balanced 3000 / performance 1000 ms, `step_up_time` 1000 / 500 / 0 ms.
@@ -65,12 +65,13 @@ Profile `stock` = restore the snapshot (all registers it saved).
 ## Safety invariants (validator in profiles.py; EVERY one needs a failing-then-passing test)
 - I1 5 points, temps strictly increasing, pwm non-decreasing, pwm 0..255, temps 0..100 C.
 - I2 pwm >= role floor at every point.
-- I3 For roles pump and cpu (and any unknown role): pwm >= 204 at every point whose temp >= 70 C, and the last point reaches 255 at a temp <= 80 C. For role case: pwm >= 150 at points >= 75 C and last point 255 at <= 80 C.
+- I3-pump: header 7 is the pump of a custom water loop and runs at a CONSTANT speed: all 5 points equal, value >= 140 (flat curves use temps 35/50/60/68/75 C).
+- I3 For role cpu (and any unknown role): pwm >= 204 at every point whose temp >= 70 C, and the last point reaches 255 at a temp <= 80 C. For role case: pwm >= 150 at points >= 75 C and last point 255 at <= 80 C.
 - I4 Source plausibility (above). A source that reads 127 C or 0 C is rejected.
 - I5 Before the first write, save a snapshot of every register that will change to `~/.local/state/k3power/stock-nct6798.json` (chip, header, enable, temp_sel, mode, step times, 5 points). Never overwrite an existing snapshot while the live curves still differ from stock-by-k3power (use a `"managed": true` marker in state); `restore` writes the snapshot back and clears the marker.
 - I6 Read back every value after writing it. On mismatch or any OSError: restore the snapshot, print `FAIL: <step>`, exit 1.
 - I7 `apply` is idempotent: a second run writes nothing (compare first) and says `already applied`.
-- I8 Order of writes per header: lower-risk first. When a new curve is hotter than the current one, write temps then pwms; otherwise write pwms then temps. Never leave a transient state where pwm is low at a high temp point. (Test with a fake that records write order.)
+- I8 (implemented 2026-12-03 as three phases, because the two-way rule below dipped between points on header 4: raise pwms, with every point whose temp moves set to 255 first; then move temps; then lower pwms to final values.) Order of writes per header: lower-risk first. When a new curve is hotter than the current one, write temps then pwms; otherwise write pwms then temps. Never leave a transient state where pwm is low at a high temp point. (Test with a fake that records write order.)
 
 ## CLI (`python3 -m k3power` and `~/.local/bin/k3power`)
 - `status [--json]`: host, backend, per-header {n, role, rpm, pwm, enable, temp_sel, source_label, points}, temps (managed source, coretemp package, gpus via nvidia-smi if present), RAPL PL1/PL2, EPP/governor. JSON keys stable; test them.
