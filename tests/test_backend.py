@@ -93,9 +93,10 @@ class ApplyRestore(SandboxTest):
         self.assertEqual(self.sys.points(4)[0], [35000, 64])
         for n in MANAGED:
             self.assertEqual(self.sys.get(f"pwm{n}_temp_sel"), 8)
-            self.assertEqual(self.sys.get(f"pwm{n}_step_down_time"), 4000)
-            self.assertEqual(self.sys.get(f"pwm{n}_step_up_time"), 400)
+            self.assertEqual(self.sys.get(f"pwm{n}_step_down_time"), int(self.stock[f"pwm{n}_step_down_time"]))
+            self.assertEqual(self.sys.get(f"pwm{n}_step_up_time"), int(self.stock[f"pwm{n}_step_up_time"]))
             self.assertEqual(self.sys.get(f"pwm{n}_enable"), 5)
+        self.assertEqual([n for n in self.io.names() if "step_" in n], [])
 
     def test_I5_snapshot_before_first_write(self):
         snap_path = pc_nct6798.snapshot_path()
@@ -157,6 +158,16 @@ class ApplyRestore(SandboxTest):
         code, _ = self.cli("apply", "quiet", io=io)
         self.assertEqual(code, 1)
         self.assert_stock()
+
+    def test_step_times_never_written(self):
+        # Live evidence 2026-12-03: the BIOS value 0 cannot be written back and later writes left the
+        # fans not following the curve. No profile, apply or restore may touch a step-time register.
+        for seq in (["quiet"], ["balanced", "performance"], ["quiet", "performance", "balanced"]):
+            io = RecordingIO()
+            for profile in seq:
+                self.assertEqual(self.cli("apply", profile, io=io)[0], 0)
+            self.assertEqual(self.cli("restore", io=io)[0], 0)
+            self.assertEqual([n for n in io.names() if "step_" in n], [], seq)
 
     def test_restore_does_not_rewrite_rounded_step_up(self):
         self.cli("apply", "quiet")

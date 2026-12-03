@@ -16,20 +16,21 @@ def pump_curve(pwm):
 
 
 PROFILES = {
-    "quiet": {"step_up": 400, "step_down": 4000, "curves": {
+    # case floor 115: the case fan on header 2 stalls between pwm 90 and 110 (live test 2026-12-03)
+    "quiet": {"curves": {
         "pump": pump_curve(153),
         "cpu": [(35, 64), (50, 90), (62, 140), (70, 205), (78, 255)],
-        "case": [(35, 51), (50, 64), (62, 102), (70, 165), (78, 255)],
+        "case": [(35, 115), (50, 120), (62, 135), (70, 170), (78, 255)],
     }},
-    "balanced": {"step_up": 400, "step_down": 2800, "curves": {
+    "balanced": {"curves": {
         "pump": pump_curve(191),
         "cpu": [(35, 89), (50, 115), (60, 165), (68, 215), (75, 255)],
-        "case": [(35, 64), (50, 89), (60, 128), (68, 190), (75, 255)],
+        "case": [(35, 128), (50, 135), (60, 150), (68, 195), (75, 255)],
     }},
-    "performance": {"step_up": 0, "step_down": 800, "curves": {
+    "performance": {"curves": {
         "pump": pump_curve(255),
         "cpu": [(35, 128), (50, 166), (60, 204), (68, 242), (72, 255)],
-        "case": [(35, 102), (50, 140), (60, 178), (68, 230), (72, 255)],
+        "case": [(35, 140), (50, 150), (60, 180), (68, 230), (72, 255)],
     }},
 }
 

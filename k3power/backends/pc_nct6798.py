@@ -167,15 +167,12 @@ class PcNct6798(core.Backend):
     def _targets(self, profile):
         if profile not in profiles.PROFILES:
             raise Refused(f"unknown profile {profile!r}")
-        spec = profiles.PROFILES[profile]
         _, sel, _ = self._source()
         targets = {}
         for n, role in sorted(self.roles.items()):
             pts = profiles.curve(profile, role)
             profiles.validate(role, pts)
-            targets[n] = {"temp_sel": sel, "step_up_time": spec["step_up"],
-                          "step_down_time": spec["step_down"],
-                          "points": [[t * 1000, p] for t, p in pts]}
+            targets[n] = {"temp_sel": sel, "points": [[t * 1000, p] for t, p in pts]}
         return targets
 
     def _plan(self, targets):
@@ -183,6 +180,9 @@ class PcNct6798(core.Backend):
         plan = []
         for n, new in sorted(targets.items()):
             cur = self.read_header(n)
+            # Step times are never written: the BIOS value 0 (no smoothing) cannot be written back,
+            # and after live writes on 2026-12-03 the fans stopped following the curve until a reboot.
+            new = {**new, **{a: cur[a] for a in STEP_ATTRS}}
             hotter = temps.get(new["temp_sel"], 0) >= temps.get(cur["temp_sel"], 0)
             plan += [(n, attr, value, _old_value(cur, attr))
                      for attr, value in order_writes(cur, new, hotter)]

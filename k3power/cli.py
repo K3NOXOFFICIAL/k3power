@@ -44,7 +44,7 @@ def build_parser():
 def _profiles_text():
     lines = []
     for name, spec in profiles.PROFILES.items():
-        lines.append(f"{name}: step_up {spec['step_up']} ms, step_down {spec['step_down']} ms")
+        lines.append(f"{name}:")
         for role, pts in spec["curves"].items():
             lines.append(f"  {role:5} " + " ".join(f"{t}:{p}" for t, p in pts))
     lines.append("stock: restore the saved snapshot")

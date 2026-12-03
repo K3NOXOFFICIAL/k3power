@@ -59,8 +59,17 @@ Config file `~/.config/k3power/pc.json` (created by `k3power init`, never overwr
 | pump | flat 153 (60%) | flat 191 (75%) | flat 255 |
 | cpu | 35:64 50:90 62:140 70:205 78:255 | 35:89 50:115 60:165 68:215 75:255 | 35:128 50:166 60:204 68:242 72:255 |
 | case | 35:51 50:64 62:102 70:165 78:255 | 35:64 50:89 60:128 68:190 75:255 | 35:102 50:140 60:178 68:230 72:255 |
-Also set per managed header: `step_down_time` quiet 4000 / balanced 2800 / performance 800 ms, `step_up_time` 400 / 400 / 0 ms (0 = leave the register alone when it already reads 0 or 400).
+**Step times are never written** (see live evidence below). The case curves start at pwm 115+ because the fan on header 2 stalls between pwm 90 and 110.
 Live evidence 2026-12-03 (real nct6798): the chip rounds step times up to a 400 ms grid with a one-step minimum. A write of 1000 read back 1200; a write of 0 read back 400; the BIOS stock value reads 0. So a step-time register counts as "equal" to a wanted value `w` when it reads `w` or `max(400, ceil(w/400)*400)` (`step_ok`). Every other register is compared exactly. Profile values are on the grid so reads match exactly.
+More live evidence 2026-12-03 (kenos-pc):
+- The chip forces the last curve point's pwm (`auto_point5_pwm`) to 255; a written 153 reads back 255. The pump curve therefore holds one speed to 85 C and ramps to 255 at 92 C.
+- After step-time and curve writes on headers 2, 4 and 7, SmartFan IV output on them stopped following temperature (pwm2 stayed 178, pwm4 139, also under a 12-thread load that peaked at PECI 76 C). Header 1 (stock step times 0) followed curve writes within 2 s, header 3 (untouched) tracked temperature. Cause not proven; the step-time writes are the only change that cannot be undone, so they are banned. A reboot (BIOS re-init) clears it.
+- Auto mode HOLDS the last output: leaving manual mode at pwm 90 left the fan 2 stalled (0 rpm). Never leave manual mode at a low value; the guard script ends at 255 first.
+- Header 7 (loop pump, about 4485 rpm) does not respond to PWM at all (manual pwm 153: rpm unchanged). It is not worth managing; its curves are harmless but have no effect.
+- `pwmN_mode=0` (DC mode) is refused with EINVAL on this chip, so 3-pin fans on PWM-mode headers cannot be slowed.
+- Manual mode (`pwmN_enable=1`) works on the 4-pin fans: header 2: pwm 178 -> 1516 rpm, 140 -> 1218, 110 -> 981, 90 -> stall. Header 4: 139 -> 3358 rpm, 45 -> 2532 (no stall).
+- `scripts/guard_manual.py` is a stopgap: fans 2 and 4 held in manual mode, full speed above 80 C PECI and on exit.
+
 Failure state: if apply fails and the restore fully succeeds, state is `{"managed": false}`. If the restore is only partial, state stays managed with `"restore_failed": [register names]`, the snapshot is kept, and the command exits 1.
 Profile `stock` = restore the snapshot (all registers it saved).
 
