@@ -40,8 +40,9 @@ class StatusAndDryRun(SandboxTest):
         self.assertEqual(set(st), {"host", "backend", "chip", "managed", "profile", "fans", "temps", "cpu"})
         self.assertEqual(st["backend"], "pc_nct6798")
         self.assertEqual(len(st["fans"]), 7)
-        self.assertEqual(set(st["fans"][0]), {"n", "role", "rpm", "pwm", "enable", "temp_sel",
+        self.assertEqual(set(st["fans"][0]), {"n", "role", "rpm", "tach", "pwm", "enable", "temp_sel",
                                               "source_label", "points"})
+        self.assertEqual([f["tach"] for f in st["fans"]], [False, True, False, True, False, False, True])
         fan7 = st["fans"][6]
         self.assertEqual((fan7["role"], fan7["rpm"], fan7["enable"]), ("pump", 4470, 5))
         self.assertEqual(fan7["source_label"], "PECI Agent 0 Calibration")
@@ -218,6 +219,26 @@ class ApplyRestore(SandboxTest):
         self.assertFalse([n for n in names if n.endswith("_enable") or n.endswith("_mode")])
         self.assertFalse([n for n in names if int(n[3]) in UNTOUCHED])
         self.assertTrue(all(Path(p).parent == self.sys.chip for p, _ in io.writes))
+
+    def test_status_text_no_tach(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            __import__("k3power.cli", fromlist=["main"]).main(
+                ["--sysfs", str(self.sys.root), "status"], io=self.io, gpu_reader=list)
+        lines = {l.split()[0]: l for l in buf.getvalue().splitlines() if l.strip().startswith("fan")}
+        for n in UNTOUCHED:
+            self.assertIn("no tach (3-pin or unused)", lines[f"fan{n}"])
+        self.assertIn("rpm 4470", lines["fan7"])
+
+    def test_hard_stop_mode_never_written(self):
+        io = RecordingIO()
+        for args in (("apply", "quiet"), ("apply", "balanced"), ("apply", "performance"), ("restore",)):
+            self.assertEqual(self.cli(*args, io=io)[0], 0)
+        self.assertTrue(io.writes)
+        self.assertEqual([n for n in io.names() if n.endswith("_mode")], [])
+        with self.assertRaises(Refused):
+            PcNct6798(str(self.sys.root), io=io, gpu_reader=list)._write(2, "mode", 1)
 
     def test_hard_stop_write_guard(self):
         b = PcNct6798(str(self.sys.root), io=self.io, gpu_reader=list)

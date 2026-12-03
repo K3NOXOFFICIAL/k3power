@@ -267,9 +267,12 @@ class PcNct6798(core.Backend):
         fans = []
         for n in HEADERS:
             h = self.read_header(n)
+            rpm = self._try_int(self.chip / f"fan{n}_input")
             fans.append({
                 "n": n, "role": self.roles.get(n, "ignored" if n in self.ignore else None),
-                "rpm": self._try_int(self.chip / f"fan{n}_input"),
+                "rpm": rpm,
+                # 3-pin fans report no rpm, so rpm 0 on an ignored header is not proof it is empty.
+                "tach": not (rpm == 0 and n in self.ignore),
                 "pwm": self._try_int(self._p(n)), "enable": h["enable"],
                 "temp_sel": h["temp_sel"], "source_label": by_index.get(h["temp_sel"]),
                 "points": [[t / 1000, p] for t, p in h["points"]],

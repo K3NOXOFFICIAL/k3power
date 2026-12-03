@@ -13,11 +13,11 @@ Python 3.14 stdlib only. No pip deps. Tests use `unittest` (no pytest installed)
 - All 7 headers: `pwmN_enable=5` (SmartFan IV, hardware curve), `pwmN_mode=1`, `pwmN_temp_sel=9`.
 - udev rule `/etc/udev/rules.d/60-fan-control.rules` does `chmod a+w /sys%p/pwm*`. So all `pwm*` files (incl. `pwmN_auto_pointM_{pwm,temp}`, `_temp_sel`, `_step_up_time`, `_step_down_time`) are writable by user without root. A same-value write to `pwm3_auto_point1_pwm` was tested OK.
 - Curves are 5 points: `pwmN_auto_pointM_temp` (millidegrees C, e.g. 45000) and `pwmN_auto_pointM_pwm` (0-255).
-- Headers 1, 5, 6: rpm 0, flat curve 255. Nothing connected. LEAVE UNTOUCHED.
+- Headers 1, 5, 6: rpm 0, flat curve 255. No tach, may hold 3-pin fans; untouched until Keno names them.
 - Header 7: rpm 4470 at pwm 255, curve flat 255 at all temps (p1=0C/255). **Main noise source.** Pump of Keno's custom water loop (2026-12-03): constant speed, never stall it. Radiator fans are headers 2 and 4.
 - Header 4: rpm ~3068 at pwm 136; curve 20C/51 45C/102 65C/178 70C/255 125C/255.
 - Header 2: rpm ~1553 at pwm 178; curve 20C/153 45C/178 60C/216 70C/255 125C/255 (60% minimum).
-- Header 3: rpm 0, curve 40C/91 65C/140 75C/165 88C/255 (step_up 8000, step_down 2000). Nothing connected. Leave untouched.
+- Header 3: rpm 0, curve 40C/91 65C/140 75C/165 88C/255 (step_up 8000, step_down 2000). No tach, may hold 3-pin fans; untouched until Keno names them.
 - Temp inputs in that hwmon (labels from `tempN_label`): SYSTIN 36C, CPUTIN 49C, AUXTIN2 127C (bogus), AUXTIN4 127C (bogus), PECI Agent 0 64C, PECI Agent 0 Calibration 45C (this is what temp_sel=9 uses; reads ~15C below real, so curves react late), PCH_CHIP_CPU_MAX_TEMP 0C (bogus), PCH_CHIP_TEMP 74C, PCH_CPU_TEMP 0C (bogus).
 - coretemp (`name`=coretemp) temp1_input 57C at the same moment.
 - RAPL `/sys/class/powercap/intel-rapl:0`: PL1 constraint_0 = 125 W, PL2 constraint_1 = 4095 W (root-only write).

@@ -55,7 +55,8 @@ def _status_text(st):
     lines = [f"{st['host']} backend {st['backend']} managed={st['managed']} profile={st['profile']}"]
     for f in st["fans"]:
         pts = " ".join(f"{t:g}:{p}" for t, p in f["points"])
-        lines.append(f"  fan{f['n']} {str(f['role']):8} rpm {f['rpm']} pwm {f['pwm']} "
+        rpm = f"rpm {f['rpm']}" if f["tach"] else "no tach (3-pin or unused)"
+        lines.append(f"  fan{f['n']} {str(f['role']):8} {rpm} pwm {f['pwm']} "
                      f"enable {f['enable']} src {f['source_label']} | {pts}")
     t, c = st["temps"], st["cpu"]
     lines.append(f"  source {t['source']['label']} {t['source']['c']} C, "
