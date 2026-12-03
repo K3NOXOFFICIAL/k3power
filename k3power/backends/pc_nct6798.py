@@ -10,6 +10,21 @@ WRITABLE = {"temp_sel", "step_up_time", "step_down_time"} | {
     f"auto_point{m}_{k}" for m in POINTS for k in ("temp", "pwm")}
 DEFAULT_CONFIG = {"chip": CHIP, "roles": {"2": "case", "4": "cpu", "7": "pump"},
                   "ignore": [1, 3, 5, 6], "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
+STEP_ATTRS = ("step_up_time", "step_down_time")
+# Live evidence 2026-12-03: the chip rounds step times up to a 400 ms grid, one step minimum.
+# A write of 1000 reads back 1200 and a write of 0 reads back 400, while the BIOS stock value reads 0.
+STEP_QUANTUM = 400
+
+
+def step_ok(want, read):
+    """True when a step-time register holds `want` as the hardware stores it: rounded up to the
+    400 ms grid with a one-step minimum (a stock 0 is also accepted for want 0)."""
+    rounded = max(STEP_QUANTUM, -(-want // STEP_QUANTUM) * STEP_QUANTUM)
+    return read in (want, rounded)
+
+
+def _same(attr, want, read):
+    return step_ok(want, read) if attr in STEP_ATTRS else want == read
 
 
 def config_path():
@@ -45,8 +60,8 @@ def order_writes(cur, new, source_hotter):
     "temps then pwms / pwms then temps" rule dips between points on header 4.
     """
     pre, post = [], []
-    for attr in ("step_up_time", "step_down_time"):
-        if cur[attr] != new[attr]:
+    for attr in STEP_ATTRS:
+        if not step_ok(new[attr], cur[attr]):
             pre.append((attr, new[attr]))
     if cur["temp_sel"] != new["temp_sel"]:
         # A hotter-reading source only makes fans spin earlier, so it is safe first.
@@ -124,7 +139,7 @@ class PcNct6798(core.Backend):
         path = self._p(n, attr)
         self.io.write(path, value)
         got = self.io.read_int(path)
-        if got != value:
+        if not _same(attr, value, got):
             raise Failed(f"readback mismatch, read {got}")
 
     # -- source and planning --
@@ -174,11 +189,14 @@ class PcNct6798(core.Backend):
         return plan
 
     def _execute(self, plan):
-        for n, attr, value, _ in plan:
+        for i, (n, attr, value, _) in enumerate(plan):
             try:
                 self._write(n, attr, value)
             except (OSError, ValueError, Failed) as e:
-                raise Failed(f"pwm{n}_{attr}={value} ({e})") from e
+                err = Failed(f"pwm{n}_{attr}={value} ({e})")
+                # The failed write and everything not yet written; apply stops at the first failure (I8).
+                err.pending = [f"pwm{m}_{a}" for m, a, _, _ in plan[i:]]
+                raise err from e
 
     def _print_plan(self, plan):
         for n in sorted({p[0] for p in plan}):
@@ -220,9 +238,15 @@ class PcNct6798(core.Backend):
         self._restoring = set(targets)
         try:
             self._execute(self._plan(targets))
+        except Failed as e:
+            # Partial restore: stay managed, keep the snapshot, and say what is still not stock.
+            profile = (core.load_json(state_path()) or {}).get("profile")
+            pending = getattr(e, "pending", [])
+            core.save_json(state_path(), {"managed": True, "profile": profile, "restore_failed": pending})
+            raise Failed("restore incomplete: " + ", ".join(pending) + f" ({e})") from e
         finally:
             self._restoring = set()
-        core.save_json(state_path(), {"managed": False, "profile": "stock"})
+        core.save_json(state_path(), {"managed": False})
 
     # -- commands --
 
@@ -244,7 +268,7 @@ class PcNct6798(core.Backend):
             try:
                 self._restore_from(snap)
             except Failed as e2:
-                self.out(f"FAIL: restore {e2}")
+                self.out(f"FAIL: {e2}")
                 return 1
             self.out("restored snapshot")
             return 1

@@ -74,6 +74,16 @@ class ApplyRestore(SandboxTest):
         super().setUp()
         self.stock = self.sys.pwm_files()
 
+    def assert_stock(self):
+        """Registers equal the snapshot; step times only need the chip's rounded grid (400 ms)."""
+        now = self.sys.pwm_files()
+        self.assertEqual(set(now), set(self.stock))
+        for name, want in self.stock.items():
+            if name.endswith(("_step_up_time", "_step_down_time")):
+                self.assertTrue(pc_nct6798.step_ok(int(want), int(now[name])), f"{name}: {want} -> {now[name]}")
+            else:
+                self.assertEqual(now[name], want, name)
+
     def test_apply_quiet_sets_curves(self):
         code, _ = self.cli("apply", "quiet")
         self.assertEqual(code, 0)
@@ -82,6 +92,7 @@ class ApplyRestore(SandboxTest):
         for n in MANAGED:
             self.assertEqual(self.sys.get(f"pwm{n}_temp_sel"), 8)
             self.assertEqual(self.sys.get(f"pwm{n}_step_down_time"), 4000)
+            self.assertEqual(self.sys.get(f"pwm{n}_step_up_time"), 400)
             self.assertEqual(self.sys.get(f"pwm{n}_enable"), 5)
 
     def test_I5_snapshot_before_first_write(self):
@@ -112,7 +123,7 @@ class ApplyRestore(SandboxTest):
         self.assertEqual(pc_nct6798.snapshot_path().read_text(), snap)
         code, _ = self.cli("restore")
         self.assertEqual(code, 0)
-        self.assertEqual(self.sys.pwm_files(), self.stock)
+        self.assert_stock()
         self.assertFalse(json.loads(pc_nct6798.state_path().read_text())["managed"])
 
     def test_I5_managed_without_snapshot_refuses(self):
@@ -127,8 +138,8 @@ class ApplyRestore(SandboxTest):
         io = RecordingIO(fail_on_write=3)
         code, _ = self.cli("apply", "quiet", io=io)
         self.assertEqual(code, 1)
-        self.assertEqual(self.sys.pwm_files(), self.stock)
-        self.assertFalse(json.loads(pc_nct6798.state_path().read_text())["managed"])
+        self.assert_stock()
+        self.assertEqual(json.loads(pc_nct6798.state_path().read_text()), {"managed": False})
 
     def test_I6_failure_prints_FAIL(self):
         import contextlib, io as iomod
@@ -143,7 +154,45 @@ class ApplyRestore(SandboxTest):
         io = RecordingIO(corrupt_readback_on=5)
         code, _ = self.cli("apply", "quiet", io=io)
         self.assertEqual(code, 1)
-        self.assertEqual(self.sys.pwm_files(), self.stock)
+        self.assert_stock()
+
+    def test_restore_does_not_rewrite_rounded_step_up(self):
+        self.cli("apply", "quiet")
+        io = RecordingIO()
+        self.assertEqual(self.cli("restore", io=io)[0], 0)
+        self.assert_stock()
+        # step_up reads 400 against a stock 0: equal under the hardware rule, so no write
+        self.assertEqual([n for n in io.names() if n.endswith("_step_up_time")], [])
+
+    def test_performance_leaves_rounded_step_up_alone(self):
+        self.sys.set("pwm2_step_up_time", 400)
+        io = RecordingIO()
+        self.assertEqual(self.cli("apply", "performance", io=io)[0], 0)
+        self.assertNotIn("pwm2_step_up_time", io.names())
+
+    def test_partial_restore_keeps_state_and_names_failures(self):
+        import contextlib, io as iomod
+
+        class FailTwice(RecordingIO):
+            attempts = 0
+
+            def write(inner, path, value):
+                inner.attempts += 1
+                if inner.attempts in (3, 4):
+                    raise OSError(5, "injected write failure", str(path))
+                super().write(path, value)
+
+        buf = iomod.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = PcNct6798(str(self.sys.root), io=FailTwice(), gpu_reader=list).apply("quiet")
+        self.assertEqual(code, 1)
+        state = json.loads(pc_nct6798.state_path().read_text())
+        self.assertTrue(state["managed"])
+        self.assertEqual(state["profile"], "quiet")
+        self.assertTrue(state["restore_failed"])
+        self.assertTrue(pc_nct6798.snapshot_path().exists())
+        self.assertIn("restore incomplete", buf.getvalue())
+        self.assertIn(state["restore_failed"][0], buf.getvalue())
 
     def test_I7_second_apply_writes_nothing(self):
         self.cli("apply", "quiet")
@@ -171,7 +220,7 @@ class ApplyRestore(SandboxTest):
                     self.assertEqual(self.cli(*args, io=io)[0], 0)
                     after = {n: self.sys.points(n) for n in MANAGED}
                     self.check_transients(before, io.writes, after)
-            self.assertEqual(self.sys.pwm_files(), self.stock)
+            self.assert_stock()
 
     def check_transients(self, before, writes, after):
         state = {n: [list(p) for p in pts] for n, pts in before.items()}

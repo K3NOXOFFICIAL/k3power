@@ -59,7 +59,9 @@ Config file `~/.config/k3power/pc.json` (created by `k3power init`, never overwr
 | pump | flat 153 (60%) | flat 191 (75%) | flat 255 |
 | cpu | 35:64 50:90 62:140 70:205 78:255 | 35:89 50:115 60:165 68:215 75:255 | 35:128 50:166 60:204 68:242 72:255 |
 | case | 35:51 50:64 62:102 70:165 78:255 | 35:64 50:89 60:128 68:190 75:255 | 35:102 50:140 60:178 68:230 72:255 |
-Also set per managed header: `step_down_time` quiet 4000 / balanced 3000 / performance 1000 ms, `step_up_time` 1000 / 500 / 0 ms.
+Also set per managed header: `step_down_time` quiet 4000 / balanced 2800 / performance 800 ms, `step_up_time` 400 / 400 / 0 ms (0 = leave the register alone when it already reads 0 or 400).
+Live evidence 2026-12-03 (real nct6798): the chip rounds step times up to a 400 ms grid with a one-step minimum. A write of 1000 read back 1200; a write of 0 read back 400; the BIOS stock value reads 0. So a step-time register counts as "equal" to a wanted value `w` when it reads `w` or `max(400, ceil(w/400)*400)` (`step_ok`). Every other register is compared exactly. Profile values are on the grid so reads match exactly.
+Failure state: if apply fails and the restore fully succeeds, state is `{"managed": false}`. If the restore is only partial, state stays managed with `"restore_failed": [register names]`, the snapshot is kept, and the command exits 1.
 Profile `stock` = restore the snapshot (all registers it saved).
 
 ## Safety invariants (validator in profiles.py; EVERY one needs a failing-then-passing test)
