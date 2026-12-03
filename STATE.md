@@ -3,7 +3,8 @@
 ## Set up
 - Repo `~/k3power`, branch `build/k3power-v0` (HEAD 80c61fd). Python 3.14, stdlib only. Contract: `docs/SPEC.md`.
 - `python3 -m k3power status|profiles|apply <quiet|balanced|performance> [--dry-run]|restore|snapshot|init|root-script` (PC backend `pc_nct6798`, programs nct6798 SmartFan IV curves). 52 unit tests: `python3 -m unittest discover -s tests`.
-- Not installed yet: no `~/.local/bin/k3power`, no systemd unit.
+- Installed: `scripts/install.sh` put a wrapper at `~/.local/bin/k3power` (no service). `k3power verify` checks the live fan output follows the curve; `scripts/post_reboot.sh` applies quiet, verifies, load-tests and rolls back on any failure (it refuses before a reboot).
+- No systemd unit for k3power itself yet.
 - Stopgap running now: user unit `k3power-guard` (transient, from `scripts/guard_manual.py`): fans 2 and 4 in manual mode at pwm 178/139, full speed above 80 C PECI, full speed then auto on exit. It disappears at reboot.
 
 ## Status quo
@@ -15,7 +16,7 @@
 - Root-only knobs (RAPL PL1 125 W, EPP `performance`, GPU fans) are not touched. `k3power root-script` prints a script; nothing ran.
 
 ## Open TODOs
-1. Keno: reboot the PC (resets the chip), then `python3 -m k3power apply quiet`, check pwm2/pwm4 follow temperature, run the load test. If curves still do not take effect on 2/4, switch to a manual-mode daemon (floors: fan 2 >= 115, fan 4 any).
+1. Keno chose "reboot later" (2026-12-03). After the reboot run `bash ~/k3power/scripts/post_reboot.sh` (apply, verify, load test, auto rollback). If verify fails on 2/4, switch to a manual-mode daemon (floors: fan 2 >= 115, fan 4 any).
 2. Keno: BIOS Q-Fan: set the 3-pin headers to DC mode (software cannot).
 3. Build daemon + user unit + install script (reapply after boot/resume), TUI, `zenbook` passthrough backend.
 4. Laptop: when kenos-laptop is on Tailscale, copy `~/.local/share/zenpower` and `~/.local/bin/zenpower`, port as the `zenbook` backend; gate = its 68 tests green.
