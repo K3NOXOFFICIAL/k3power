@@ -1,0 +1,45 @@
+[Unit]
+Description=zenpower adaptive profile + fan-boost controller (kenos-laptop; mode in ~/.config/zenpower/config.json)
+After=zenbook-thermal-guard.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/bin/zenpower --daemon
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=default.target
+---CFG
+{
+ "fan": {
+  "enabled": true,
+  "on_c": 78.0,
+  "off_c": 72.0,
+  "min_hold_s": 60,
+  "slope_c_per_10s": 3.5,
+  "slope_min_c": 74.0
+ },
+ "mode": "live",
+ "temp_target_c": 75.0,
+ "schedules": [
+  {
+   "name": "night",
+   "enabled": true,
+   "days": "mon,tue,wed,thu,fri,sat,sun",
+   "from": "23:00",
+   "to": "07:00",
+   "max_profile": "zenbook-cool",
+   "min_profile": null,
+   "fan_boost": false
+  }
+ ],
+ "dwell_up_s": 0,
+ "allow_performance": false
+}---TUNED
+---ROOTKNOBS
+faceid-zenpower-fix-2026-12-02.sh
+zenpower-ppd-fix-2026-11-30.sh
+zenpower-root-knobs-2026-11-30.sh
+zenpower-root-knobs-2026-11-30.sh.bak-k3nox-20261201-195549
+zenpower-STATE.md
