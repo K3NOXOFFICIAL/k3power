@@ -5,27 +5,29 @@ from .core import Refused
 ROLE_FLOORS = {"pump": 140, "cpu": 64, "case": 51}
 STRICT_FLOOR = max(ROLE_FLOORS.values())  # unknown roles get the strictest floor
 SOURCE_RANGE_C = (15, 110)
-FLAT_TEMPS = (35, 50, 60, 68, 75)
+PUMP_TEMPS = (35, 55, 70, 85, 92)
+PUMP_HOLD_C = 85  # the pump holds one speed at least up to here
 
 
-def flat(pwm):
-    """Constant-speed curve: the loop pump runs at one pwm at every temp."""
-    return [(t, pwm) for t in FLAT_TEMPS]
+def pump_curve(pwm):
+    """Loop pump: one constant pwm. The chip forces the last point's pwm to 255 (live evidence
+    2026-12-03: writing 153 read back 255), so the pump only ramps to full at a very hot CPU."""
+    return [(t, pwm) for t in PUMP_TEMPS[:4]] + [(PUMP_TEMPS[4], 255)]
 
 
 PROFILES = {
     "quiet": {"step_up": 400, "step_down": 4000, "curves": {
-        "pump": flat(153),
+        "pump": pump_curve(153),
         "cpu": [(35, 64), (50, 90), (62, 140), (70, 205), (78, 255)],
         "case": [(35, 51), (50, 64), (62, 102), (70, 165), (78, 255)],
     }},
     "balanced": {"step_up": 400, "step_down": 2800, "curves": {
-        "pump": flat(191),
+        "pump": pump_curve(191),
         "cpu": [(35, 89), (50, 115), (60, 165), (68, 215), (75, 255)],
         "case": [(35, 64), (50, 89), (60, 128), (68, 190), (75, 255)],
     }},
     "performance": {"step_up": 0, "step_down": 800, "curves": {
-        "pump": flat(255),
+        "pump": pump_curve(255),
         "cpu": [(35, 128), (50, 166), (60, 204), (68, 242), (72, 255)],
         "case": [(35, 102), (50, 140), (60, 178), (68, 230), (72, 255)],
     }},
@@ -69,8 +71,11 @@ def validate(role, points, source_c=None):
     if any(p < floor for p in pwms):
         raise InvariantError("I2", f"{role} pwm below floor {floor}: {pwms}")
     if role == "pump":
-        if len(set(pwms)) != 1:
-            raise InvariantError("I3", f"pump must be flat (all 5 pwm equal): {pwms}")
+        if len(set(pwms[:4])) != 1:
+            raise InvariantError("I3", f"pump must hold one speed (points 1-4 equal): {pwms}")
+        if temps[3] < PUMP_HOLD_C or pwms[4] != 255:
+            raise InvariantError(
+                "I3", f"pump holds its speed to >= {PUMP_HOLD_C} C, then ramps to 255: {points}")
         if source_c is not None:
             check_source(source_c)
         return

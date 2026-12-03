@@ -102,6 +102,9 @@ class RecordingIO(SysIO):
             raise OSError(5, "injected write failure", str(path))
         self.writes.append((str(path), int(value)))
         super().write(path, value)
+        if str(path).endswith("_auto_point5_pwm"):
+            # Real chip, 2026-12-03: the last point's pwm is forced to 255 (153 read back 255).
+            super().write(path, 255)
         if str(path).endswith(("_step_up_time", "_step_down_time")):
             # Real chip, 2026-12-03: 1000 reads back 1200, 0 reads back 400 (400 ms grid, one step minimum).
             super().write(path, max(400, -(-int(value) // 400) * 400))

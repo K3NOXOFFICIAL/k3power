@@ -41,7 +41,7 @@ class ValidateTest(unittest.TestCase):
         self.assertInvariant("I2", "cpu", [(35, 63), (50, 90), (62, 140), (70, 205), (78, 255)])
 
     def test_I2_pump_flat_below_140(self):
-        self.assertInvariant("I2", "pump", profiles.flat(139))
+        self.assertInvariant("I2", "pump", profiles.pump_curve(139))
 
     def test_I3_G5b_last_point_200(self):
         self.assertInvariant("I3", "cpu", [(35, 64), (50, 90), (62, 140), (70, 205), (78, 205)])
@@ -59,12 +59,20 @@ class ValidateTest(unittest.TestCase):
     def test_I3_unknown_role_is_strict(self):
         self.assertInvariant("I3", "mystery", [(35, 140), (50, 150), (62, 160), (72, 170), (78, 255)])
 
-    def test_I3_pump_flat_passes(self):
+    def test_I3_pump_constant_passes(self):
         for pwm in (140, 153, 191, 255):
-            validate("pump", profiles.flat(pwm))
+            validate("pump", profiles.pump_curve(pwm))
 
     def test_I3_pump_ramp_rejected(self):
         self.assertInvariant("I3", "pump", [(35, 140), (55, 153), (65, 190), (72, 230), (78, 255)])
+
+    def test_I3_pump_must_hold_speed_to_85C(self):
+        # the old "flat" shape with 255 at 75 C would make the pump ramp at a normal load
+        self.assertInvariant("I3", "pump", [(35, 153), (50, 153), (60, 153), (68, 153), (75, 255)])
+
+    def test_I3_pump_last_point_is_255(self):
+        # the chip forces point 5 to 255 anyway; a profile that claims otherwise is wrong
+        self.assertInvariant("I3", "pump", [(35, 153), (55, 153), (70, 153), (85, 153), (92, 200)])
 
     def test_I4_G5c_source_127C(self):
         self.assertInvariant("I4", "cpu", CPU_OK, 127)
@@ -74,7 +82,7 @@ class ValidateTest(unittest.TestCase):
 
     def test_I4_plausible_source_passes(self):
         validate("cpu", CPU_OK, 64)
-        validate("pump", profiles.flat(153), 64)
+        validate("pump", profiles.pump_curve(153), 64)
 
 
 if __name__ == "__main__":
