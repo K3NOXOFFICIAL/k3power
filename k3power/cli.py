@@ -36,6 +36,7 @@ def build_parser():
     a.add_argument("profile", choices=sorted(profiles.PROFILES))
     a.add_argument("--dry-run", action="store_true")
     sub.add_parser("restore")
+    sub.add_parser("verify")
     sub.add_parser("snapshot")
     sub.add_parser("root-script")
     return p
@@ -100,6 +101,8 @@ def main(argv=None, io=None, gpu_reader=None):
             return backend.apply(args.profile, args.dry_run)
         if args.cmd == "restore":
             return backend.restore()
+        if args.cmd == "verify":
+            return backend.verify()
         return backend.snapshot()
     except (core.Refused, profiles.InvariantError) as e:
         print(f"REFUSED: {e}", file=sys.stderr)

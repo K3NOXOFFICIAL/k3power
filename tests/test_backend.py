@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from fakesys import HEADERS, RecordingIO, SandboxTest
-from k3power import profiles
+from k3power import hwmon, profiles
 from k3power.backends import pc_nct6798
 from k3power.backends.pc_nct6798 import PcNct6798, order_writes
 from k3power.core import Refused
@@ -158,6 +158,17 @@ class ApplyRestore(SandboxTest):
         code, _ = self.cli("apply", "quiet", io=io)
         self.assertEqual(code, 1)
         self.assert_stock()
+
+    def test_verify_follows_and_detects_stuck_header(self):
+        self.cli("apply", "quiet")
+        b = PcNct6798(str(self.sys.root), io=self.io, gpu_reader=list, out=lambda *_: None)
+        temps = hwmon.read_all_temps(b.io, b.chip)
+        for n in MANAGED:
+            h = b.read_header(n)
+            self.sys.set(f"pwm{n}", round(pc_nct6798.curve_at(h["points"], temps[h["temp_sel"]])))
+        self.assertEqual(self.cli("verify")[0], 0)
+        self.sys.set("pwm2", 255 if int(self.sys.get("pwm2")) < 128 else 0)  # far from its curve
+        self.assertEqual(self.cli("verify")[0], 1)
 
     def test_step_times_never_written(self):
         # Live evidence 2026-12-03: the BIOS value 0 cannot be written back and later writes left the

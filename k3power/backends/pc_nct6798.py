@@ -283,6 +283,28 @@ class PcNct6798(core.Backend):
         self.out("OK: restored snapshot")
         return 0
 
+    def verify(self, tolerance=40):
+        """Do the managed headers follow their curve? Compares the live pwm output with the curve
+        at the header's own temp source. Live evidence 2026-12-03: after unsafe writes the output
+        stopped following temperature while every register still read back correctly."""
+        temps = hwmon.read_all_temps(self.io, self.chip)
+        ok = True
+        for n in sorted(self.roles):
+            h = self.read_header(n)
+            temp_c = temps.get(h["temp_sel"])
+            if temp_c is None:
+                self.out(f"header {n}: temp source {h['temp_sel']} unreadable")
+                ok = False
+                continue
+            want = round(curve_at(h["points"], temp_c))
+            now = self.io.read_int(self._p(n))
+            good = abs(now - want) <= tolerance
+            ok = ok and good
+            self.out(f"header {n} ({self.roles[n]}): pwm {now}, curve says {want} at {temp_c:g} C "
+                     f"-> {'OK' if good else 'NOT FOLLOWING'}")
+        self.out("verify: " + ("OK" if ok else "FAIL"))
+        return 0 if ok else 1
+
     def status(self):
         labels = hwmon.temp_labels(self.io, self.chip)
         by_index = {n: label for label, n in labels.items()}
