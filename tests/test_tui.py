@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from fakesys import FakeSys, RecordingIO, SandboxTest
-from k3power import cli, profiles, tui
+from k3power import cli, hwmon, profiles, tui
 from k3power.backends.pc_nct6798 import PcNct6798
 
 ENTER, DOWN = 10, curses.KEY_DOWN
@@ -16,7 +16,7 @@ def forbidden(names):
     return [n for n in names if "step_" in n or n.endswith("_enable")]
 
 
-class TuiTest(SandboxTest):
+class TuiHelpers(SandboxTest):
     def backend(self, io=None, root=None):
         return PcNct6798(str(root or self.sys.root), io=io or self.io, gpu_reader=list, out=lambda *_: None)
 
@@ -25,6 +25,8 @@ class TuiTest(SandboxTest):
         ui.refresh()
         return ui
 
+
+class TuiTest(TuiHelpers):
     def test_render_shows_header_fans_and_profiles(self):
         text = "\n".join(s for s, _, _ in tui.render_lines(self.ui(), 100))
         self.assertIn("K3POWER", text)
@@ -54,7 +56,7 @@ class TuiTest(SandboxTest):
         self.assertEqual(ui.sel, 1)
         ui.key(ord("k"))
         ui.key(ord("k"))
-        self.assertEqual(ui.sel, len(tui.rows()) - 1)  # wraps up to the restore row
+        self.assertEqual(ui.sel, len(ui.rows()) - 1)  # wraps up to the restore row
         ui.sel = 0
         ui.key(ENTER)
         self.assertEqual(ui.confirm, ("apply", "quiet"))
@@ -104,7 +106,7 @@ class TuiTest(SandboxTest):
 
     def test_restore_without_snapshot_is_a_message_not_a_crash(self):
         ui = self.ui()
-        ui.sel = len(tui.rows()) - 1
+        ui.sel = len(ui.rows()) - 1
         ui.key(ENTER)
         ui.key(ord("y"))
         ui.run_pending()
@@ -144,6 +146,119 @@ class TuiTest(SandboxTest):
             code = cli.main(["--sysfs", str(self.sys.root), "tui"], io=self.io, gpu_reader=list)
         self.assertEqual(code, 7)
         run.assert_not_called()
+
+
+class FanControlKeys(TuiHelpers):
+    def fan_ui(self, n=4):
+        ui = self.ui()
+        ui.sel = ui.rows().index(("fan", n))
+        return ui
+
+    def set_source_temp(self, celsius):
+        b = self.backend()
+        self.sys.set(f"temp{hwmon.temp_labels(b.io, b.chip)['PECI Agent 0']}_input", int(celsius * 1000))
+
+    def test_every_managed_fan_has_a_row(self):
+        rows = self.ui().rows()
+        for n in (2, 4, 7):
+            self.assertIn(("fan", n), rows)
+        self.assertNotIn(("fan", 3), rows)
+
+    def test_m_asks_then_goes_manual_and_m_again_returns_to_auto(self):
+        self.set_source_temp(40)
+        ui = self.fan_ui()
+        ui.key(ord("m"))
+        self.assertEqual(ui.confirm[0], "manual")
+        ui.key(ord("y"))
+        ui.run_pending()
+        self.assertEqual(self.sys.get("pwm4_enable"), 1)
+        self.assertTrue(ui.msg.startswith("OK"), ui.msg)
+        ui.key(ord("m"))
+        ui.run_pending()
+        self.assertEqual(self.sys.get("pwm4_enable"), 5)
+
+    def test_plus_needs_manual_first_then_steps_the_duty(self):
+        self.set_source_temp(40)
+        ui = self.fan_ui()
+        ui.key(ord("+"))
+        self.assertIn("press m first", ui.msg)
+        self.assertIsNone(ui.pending)
+        ui.key(ord("m"))
+        ui.key(ord("y"))
+        ui.run_pending()
+        before = self.sys.get("pwm4")
+        ui.key(curses.KEY_RIGHT)
+        ui.run_pending()
+        self.assertEqual(self.sys.get("pwm4"), min(255, before + 5))
+
+    def test_zero_and_mode_ask_first(self):
+        ui = self.fan_ui()
+        ui.key(ord("0"))
+        self.assertEqual(ui.confirm, ("manual", (4, 0)))
+        ui.key(ord("n"))
+        ui.key(ord("d"))
+        self.assertEqual(ui.confirm[0], "mode")
+        ui.key(ord("y"))
+        ui.run_pending()
+        self.assertIn(self.sys.get("pwm4_mode"), (0, 1))
+        self.assertTrue(ui.msg.startswith("OK"), ui.msg)
+
+    def test_curve_editor_edits_confirms_and_writes_only_curve_registers(self):
+        ui = self.fan_ui(2)
+        ui.key(ord("c"))
+        self.assertIsNotNone(ui.curve)
+        text = "\n".join(s for s, _, _ in tui.render_lines(ui, 120))
+        self.assertIn("CURVE fan2", text)
+        ui.key(curses.KEY_DOWN)
+        ui.key(curses.KEY_RIGHT)
+        ui.key(ord("+"))
+        ui.key(10)
+        self.assertEqual(ui.confirm[0], "curve")
+        ui.key(ord("y"))
+        self.assertIsNone(ui.curve)
+        ui.run_pending()
+        self.assertTrue(ui.msg.startswith(("OK", "FAIL")), ui.msg)
+        self.assertEqual(forbidden(self.io.names()), [])
+        self.assertTrue(all(n.startswith("pwm2_auto_point") for n in self.io.names()), self.io.names())
+
+    def test_curve_editor_escape_cancels_without_writes(self):
+        ui = self.fan_ui(2)
+        ui.key(ord("c"))
+        ui.key(27)
+        self.assertIsNone(ui.curve)
+        self.assertEqual(self.io.writes, [])
+
+    def test_bad_curve_shows_the_refusal_and_writes_nothing(self):
+        ui = self.fan_ui(4)
+        ui.key(ord("c"))
+        for _ in range(8):
+            ui.key(ord("-"))  # pull point 1 duty to 0: below the radiator floor
+        ui.curve["pts"][0][1] = 0
+        ui.key(10)
+        ui.key(ord("y"))
+        ui.run_pending()
+        self.assertTrue(ui.msg.startswith("FAIL"), ui.msg)
+        self.assertEqual(self.io.writes, [])
+
+    def test_refresh_runs_the_thermal_guard(self):
+        self.set_source_temp(40)
+        ui = self.fan_ui()
+        ui.key(ord("m"))
+        ui.key(ord("y"))
+        ui.run_pending()
+        self.set_source_temp(85)
+        ui.refresh()
+        self.assertTrue(ui.msg.startswith("OVERRIDE"), ui.msg)
+        self.assertEqual(self.sys.get("pwm4"), 255)
+
+    def test_run_always_releases_manual_fans(self):
+        self.set_source_temp(40)
+        b = self.backend()
+        b.set_manual(4, 120)
+        with mock.patch("k3power.tui.curses.wrapper", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                tui.run(b)
+        self.assertEqual(b.manual_headers(), [])
 
 
 if __name__ == "__main__":

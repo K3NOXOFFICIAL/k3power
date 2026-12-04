@@ -5,6 +5,8 @@ All hardware actions go through the backend's own apply/restore/verify: the TUI 
 """
 
 import curses
+import signal
+import sys
 import threading
 import time
 
@@ -13,8 +15,9 @@ from . import core, hwmon, profiles
 BOGUS_C = 120  # unconnected AUXTIN inputs read 127 C
 BAR_FULL, BAR_EMPTY = "█", "░"
 TEMP_WARN_C, TEMP_HOT_C = 80, 88  # same colour thresholds as zenpower
-REFRESH_S = 1.5
-HELP = "j/k move  Enter select  y confirm  v verify  r refresh  q quit"
+REFRESH_S = 1.0  # also the thermal-guard period for manual fans
+HELP = "j/k move  Enter/y apply  v verify  m manual  +/- duty  0 off  d DC/PWM  c curve  r refresh  q quit"
+FAN_KEYS = {ord(c) for c in "m+=-_0dc"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
 
 
 def bar(v, lo, hi, width):
@@ -24,8 +27,9 @@ def bar(v, lo, hi, width):
     return BAR_FULL * n + BAR_EMPTY * (width - n)
 
 
-def rows():
-    return [("profile", n) for n in profiles.PROFILES] + [("verify", None), ("restore", None)]
+def rows(managed=()):
+    return ([("profile", n) for n in profiles.PROFILES] + [("fan", n) for n in managed]
+            + [("verify", None), ("restore", None)])
 
 
 class Ui:
@@ -36,13 +40,80 @@ class Ui:
         self.confirm = None  # (kind, arg) waiting for y/Enter
         self.pending = None  # (kind, arg) to run
         self.log, self.st, self.busy, self.sensors = [], {}, False, []
+        self.curve = None  # curve editor: {'n', 'i', 'pts'}
 
     def refresh(self):
         try:
             self.st = self.backend.status()
             self.sensors = self._read_sensors()
-        except (OSError, ValueError, core.Refused, core.Failed) as e:
+            forced = getattr(self.backend, "guard", lambda: [])()
+            if forced:
+                self.msg = f"OVERRIDE  hot: fans {forced} forced to full speed"
+        except (OSError, ValueError, core.Refused, core.Failed, profiles.InvariantError) as e:
             self.msg = f"FAIL  status: {e}"
+
+    def rows(self):
+        managed = [f["n"] for f in self.st.get("fans", []) if f["role"] not in (None, "ignored")]
+        return rows(managed)
+
+    def _fan_key(self, k, n):
+        f = next((x for x in self.st.get("fans", []) if x["n"] == n), None)
+        if f is None:
+            return
+        manual = f["enable"] == 1
+        k = {10: ord("m"), 13: ord("m"), curses.KEY_ENTER: ord("m"),
+             curses.KEY_LEFT: ord("-"), curses.KEY_RIGHT: ord("+"), ord("="): ord("+"), ord("_"): ord("-")}.get(k, k)
+        if k == ord("m"):
+            if manual:
+                self.pending = ("auto", n)
+            else:
+                self.confirm = ("manual", (n, f["pwm"] or 255))
+        elif k in (ord("+"), ord("-")):
+            if not manual:
+                self.msg = "press m first: this fan is on its hardware curve"
+                return
+            step = 5 if k == ord("+") else -5
+            self.pending = ("pwm", (n, max(0, min(255, (f["pwm"] or 0) + step))))
+        elif k == ord("0"):
+            self.confirm = ("manual", (n, 0))
+        elif k == ord("d"):
+            self.confirm = ("mode", (n, 0 if f.get("mode") == 1 else 1))
+        elif k == ord("c"):
+            self.curve = {"n": n, "i": 0, "pts": [[round(t), p] for t, p in f["points"]]}
+
+    def _curve_key(self, k):
+        c = self.curve
+        pts, i = c["pts"], c["i"]
+        if k in (27, ord("q")):
+            self.curve, self.msg = None, "curve edit cancelled"
+        elif k in (curses.KEY_UP, ord("k")):
+            c["i"] = (i - 1) % len(pts)
+        elif k in (curses.KEY_DOWN, ord("j")):
+            c["i"] = (i + 1) % len(pts)
+        elif k == curses.KEY_LEFT:
+            pts[i][0] = max(0, pts[i][0] - 1)
+        elif k == curses.KEY_RIGHT:
+            pts[i][0] = min(125, pts[i][0] + 1)
+        elif k in (ord("-"), ord("_")):
+            pts[i][1] = max(0, pts[i][1] - 5)
+        elif k in (ord("+"), ord("=")):
+            pts[i][1] = min(255, pts[i][1] + 5)
+        elif k in (10, 13, curses.KEY_ENTER):
+            self.confirm = ("curve", (c["n"], [tuple(p) for p in pts]))
+        return True
+
+    def _manual_action(self, kind, arg):
+        b = self.backend
+        if kind in ("manual", "pwm"):
+            return f"fan{arg[0]} manual, duty {b.set_manual(*arg)}"
+        if kind == "auto":
+            b.set_auto(arg)
+            return f"fan{arg} back on its hardware curve"
+        if kind == "mode":
+            b.set_mode(*arg)
+            return f"fan{arg[0]} mode {'PWM (4-pin)' if arg[1] else 'DC (3-pin)'}"
+        b.set_curve(*arg)
+        return f"fan{arg[0]} curve written"
 
     def _read_sensors(self):
         """Every temp input of the chip as (index, label, celsius or None). Read-only."""
@@ -59,21 +130,28 @@ class Ui:
         if self.confirm:
             if k in (ord("y"), 10, 13, curses.KEY_ENTER):
                 self.pending, self.confirm = self.confirm, None
+                if self.pending[0] == "curve":
+                    self.curve = None
             else:
                 self.confirm, self.msg = None, "cancelled"
             return True
+        if self.curve:
+            return self._curve_key(k)
         if k in (ord("q"), ord("Q"), 27):
             return False
-        kind, arg = rows()[self.sel]
+        rs = self.rows()
+        kind, arg = rs[self.sel]
         if k in (curses.KEY_UP, ord("k")):
-            self.sel = (self.sel - 1) % len(rows())
+            self.sel = (self.sel - 1) % len(rs)
         elif k in (curses.KEY_DOWN, ord("j")):
-            self.sel = (self.sel + 1) % len(rows())
+            self.sel = (self.sel + 1) % len(rs)
         elif k == ord("r"):
             self.refresh()
             self.msg = "refreshed"
         elif k == ord("v"):
             self.pending = ("verify", None)
+        elif kind == "fan" and k in FAN_KEYS:
+            self._fan_key(k, arg)
         elif k in (10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT):
             if kind == "verify":
                 self.pending = ("verify", None)
@@ -94,8 +172,11 @@ class Ui:
                 rc = self.backend.apply(arg)
             elif kind == "restore":
                 rc = self.backend.restore()
-            else:
+            elif kind == "verify":
                 rc = self.backend.verify()
+            else:
+                rc = 0
+                out.append(self._manual_action(kind, arg))
         except (core.Refused, profiles.InvariantError) as e:
             rc, out = 2, [f"REFUSED: {e}"]
         except core.Failed as e:
@@ -115,7 +196,7 @@ def _fan_line(f):
     pwm = f["pwm"]
     pct = f" ({round(pwm * 100 / 255):3d}%)" if pwm is not None else ""
     curve = " ".join(f"{t:g}:{p}" for t, p in f["points"])
-    return (f"  fan{f['n']} {str(f['role'] or '-'):8} {rpm}  pwm {pwm}{pct}  en {f['enable']}"
+    return (f"  fan{f['n']} {str(f['role'] or '-'):8} {rpm}  pwm {pwm}{pct}  en {f['enable']} {'PWM' if f.get('mode') == 1 else 'DC'}"
             f"  src {f['source_label']}  | {curve}")
 
 
@@ -156,20 +237,40 @@ def render_lines(ui, width=100):
         out.append((_fan_line(f), "plain" if managed else "dim", None))
     out.append(("", "plain", None))
     out.append(("PROFILE", "bold", None))
-    for i, (kind, arg) in enumerate(rows()):
+    for i, (kind, arg) in enumerate(ui.rows()):
         label = {"profile": f"{arg}" + ("   <- active" if arg == st.get("profile") else ""),
+                 "fan": f"fan{arg} controls: m manual/auto  +/- duty  0 off  d DC/PWM  c curve",
                  "verify": "verify fans follow the curve", "restore": "restore saved snapshot"}[kind]
         out.append((f"  {'>' if i == ui.sel else ' '} {label}", "sel" if i == ui.sel else "plain", None))
     for line in ui.log[-6:]:
         out.append((f"    {line}", "dim", None))
+    if ui.curve:
+        c = ui.curve
+        out.append(("", "plain", None))
+        out.append((f"CURVE fan{c['n']}  up/down point  left/right temp  +/- duty  Enter write  Esc cancel",
+                    "bold", None))
+        for i, (t, p) in enumerate(c["pts"]):
+            out.append((f"  {'>' if i == c['i'] else ' '} {t:3d} C -> duty {p:3d} ({round(p * 100 / 255):3d}%)",
+                        "sel" if i == c["i"] else "plain", None))
     return [(s[: max(0, width - 1)], a, v) for s, a, v in out]
+
+
+def _confirm_text(kind, arg):
+    if kind == "apply":
+        return f"apply {arg}"
+    if kind == "restore":
+        return "restore the saved snapshot"
+    if kind == "manual":
+        return f"fan{arg[0]} manual at duty {arg[1]} (back to auto when you quit)"
+    if kind == "mode":
+        return f"fan{arg[0]} to {'PWM (4-pin)' if arg[1] else 'DC (3-pin)'} mode"
+    return f"write the fan{arg[0]} curve"
 
 
 def bottom_lines(ui):
     """(prompt-or-message, style) and the help line."""
     if ui.confirm:
-        kind, arg = ui.confirm
-        what = f"apply {arg}" if kind == "apply" else "restore the saved snapshot"
+        what = _confirm_text(*ui.confirm)
         return f" {what}? y/Enter = yes, any other key = no", "warn", HELP
     return ui.msg, "bold", HELP
 
@@ -227,8 +328,19 @@ class App:
 
 
 def run(backend, sysfs_root="/"):
+    """Run the TUI. Manual fans always go back to their hardware curve on exit, also on SIGTERM/SIGHUP."""
+    old = {sig: signal.signal(sig, lambda *_: sys.exit(0)) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         curses.wrapper(lambda scr: App(scr, backend).loop())
     except curses.error as e:
         raise core.Refused(f"the TUI needs a terminal ({e})")
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+        release = getattr(backend, "release_all", None)
+        if release:
+            try:
+                release()
+            except (OSError, core.Failed, core.Refused, profiles.InvariantError) as e:
+                print(f"WARNING: a fan may still be in manual mode ({e}). Run: k3power release", file=sys.stderr)
     return 0
