@@ -73,6 +73,7 @@ def read_gpus():
 
 class Backend(ABC):
     name = ""
+    tui_main = None  # a backend with its own TUI sets this to a callable(sysfs_root)
 
     @classmethod
     @abstractmethod

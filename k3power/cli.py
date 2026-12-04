@@ -39,6 +39,7 @@ def build_parser():
     sub.add_parser("verify")
     sub.add_parser("snapshot")
     sub.add_parser("root-script")
+    sub.add_parser("tui")
     return p
 
 
@@ -93,6 +94,12 @@ def main(argv=None, io=None, gpu_reader=None):
         if args.cmd == "init":
             return _init(args.force)
         backend = cls(args.sysfs, io=io, gpu_reader=gpu_reader)
+        if args.cmd == "tui":
+            hook = getattr(backend, "tui_main", None)
+            if hook:
+                return hook(args.sysfs)
+            from . import tui
+            return tui.run(backend, args.sysfs)
         if args.cmd == "status":
             st = backend.status()
             print(json.dumps(st, indent=2) if args.json else _status_text(st))
