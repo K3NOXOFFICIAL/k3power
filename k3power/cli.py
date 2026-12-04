@@ -102,7 +102,7 @@ def main(argv=None, io=None, gpu_reader=None):
             return tui.run(backend, args.sysfs)
         if args.cmd == "status":
             st = backend.status()
-            print(json.dumps(st, indent=2) if args.json else _status_text(st))
+            print(json.dumps(st, indent=2) if args.json or st.get("backend") != "pc_nct6798" else _status_text(st))
             return 0
         if args.cmd == "apply":
             return backend.apply(args.profile, args.dry_run)
