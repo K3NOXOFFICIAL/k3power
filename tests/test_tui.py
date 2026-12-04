@@ -119,6 +119,12 @@ class TuiTest(SandboxTest):
         self.assertEqual(code, 0)
         self.assertEqual(run.call_count, 1)
 
+    def test_bare_k3power_opens_the_tui(self):
+        with mock.patch("k3power.tui.run", return_value=0) as run:
+            code = cli.main(["--sysfs", str(self.sys.root)], io=self.io, gpu_reader=list)
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_count, 1)
+
     def test_cli_tui_prefers_the_backend_hook(self):
         with mock.patch.object(PcNct6798, "tui_main", staticmethod(lambda root: 7)), \
                 mock.patch("k3power.tui.run") as run:

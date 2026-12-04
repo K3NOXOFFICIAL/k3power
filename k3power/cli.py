@@ -28,7 +28,7 @@ echo OK
 def build_parser():
     p = argparse.ArgumentParser(prog="k3power", description="Quieter fans via hardware curves.")
     p.add_argument("--sysfs", default="/", metavar="ROOT", help="sysfs root (default /)")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd")  # no command = open the TUI, like zenpower
     sub.add_parser("status").add_argument("--json", action="store_true")
     sub.add_parser("init").add_argument("--force", action="store_true")
     sub.add_parser("profiles")
@@ -81,6 +81,8 @@ def main(argv=None, io=None, gpu_reader=None):
         args = build_parser().parse_args(argv)
     except SystemExit as e:
         return e.code
+    if args.cmd is None:
+        args.cmd = "tui"
     if args.cmd == "profiles":
         print(_profiles_text())
         return 0
