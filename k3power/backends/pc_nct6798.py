@@ -1,4 +1,5 @@
-"""nct6798 SmartFan IV backend. Programs the hardware curves; never writes pwmN_enable."""
+"""nct6798 SmartFan IV backend. Programs the hardware curves. Manual fan control (pwmN_enable 1, base
+pwm, pwmN_mode) exists since 2026-12-04, with Keno's explicit yes, for managed headers only."""
 
 from .. import core, cpu, hwmon, profiles
 from ..core import Failed, Refused
@@ -6,8 +7,11 @@ from ..core import Failed, Refused
 CHIP = "nct6798"
 HEADERS = range(1, 8)
 POINTS = range(1, 6)
-WRITABLE = {"temp_sel", "step_up_time", "step_down_time"} | {
+WRITABLE = {"temp_sel", "step_up_time", "step_down_time", "enable", "mode", ""} | {
     f"auto_point{m}_{k}" for m in POINTS for k in ("temp", "pwm")}
+ALLOWED_VALUES = {"enable": {1, 5}, "mode": {0, 1}}  # 1 manual, 5 SmartFan IV; 0 DC (3-pin), 1 PWM (4-pin)
+MANUAL_HOT_C = 80  # manual headers go to full speed at or above this source temp
+CASE_OFF_MAX_C = 55  # the case fan may be switched off only below this
 DEFAULT_CONFIG = {"chip": CHIP, "roles": {"2": "case", "4": "cpu", "7": "pump"},
                   "ignore": [1, 3, 5, 6], "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
 STEP_ATTRS = ("step_up_time", "step_down_time")
@@ -134,8 +138,12 @@ class PcNct6798(core.Backend):
         """The only write path. Enforces the hard stops, then reads back (I6)."""
         if attr not in WRITABLE:
             raise Refused(f"hard stop: pwm{n}_{attr} is never written by k3power")
+        if attr in ALLOWED_VALUES and value not in ALLOWED_VALUES[attr]:
+            raise Refused(f"hard stop: pwm{n}_{attr} only takes {sorted(ALLOWED_VALUES[attr])}, not {value}")
         if n in self.ignore or n not in (set(self.roles) | self._restoring):
             raise Refused(f"hard stop: header {n} is not managed")
+        if attr == "" and self._try_int(self._p(n, "enable")) != 1:
+            raise Refused(f"hard stop: pwm{n} is only written in manual mode")
         path = self._p(n, attr)
         self.io.write(path, value)
         got = self.io.read_int(path)
@@ -305,6 +313,90 @@ class PcNct6798(core.Backend):
         self.out("verify: " + ("OK" if ok else "FAIL"))
         return 0 if ok else 1
 
+    # -- manual controls (relaxes SPEC v0, Keno's yes 2026-12-04): managed headers only --
+
+    def _role(self, n):
+        if n not in self.roles:
+            raise Refused(f"header {n} is not managed (name it under roles in {config_path()})")
+        return self.roles[n]
+
+    def manual_headers(self):
+        return [n for n in sorted(self.roles) if self._try_int(self._p(n, "enable")) == 1]
+
+    def _hot(self):
+        try:
+            return self._source()[2] >= MANUAL_HOT_C
+        except profiles.InvariantError:
+            return True  # no trustworthy sensor: assume hot
+
+    def _take_over(self, n):
+        self._ensure_snapshot({n})
+        profile = (core.load_json(state_path()) or {}).get("profile") or "custom"
+        core.save_json(state_path(), {"managed": True, "profile": profile})
+
+    def set_manual(self, n, pwm):
+        """Manual duty for one header. Floors: 255 when hot, else the role floor; the case fan may
+        be 0 only below CASE_OFF_MAX_C. The pump stays on its hardware curve. Returns the duty set."""
+        role = self._role(n)
+        if role == "pump":
+            raise Refused("the pump stays on its hardware curve")
+        pwm = max(0, min(255, int(pwm)))
+        if self._hot():
+            floor = 255
+        elif role == "case" and pwm == 0 and self._source()[2] < CASE_OFF_MAX_C:
+            floor = 0
+        else:
+            floor = profiles.ROLE_FLOORS.get(role, profiles.STRICT_FLOOR)
+        pwm = max(pwm, floor)
+        self._take_over(n)
+        if self._try_int(self._p(n, "enable")) != 1:
+            self._write(n, "enable", 1)
+        self._write(n, "", pwm)
+        return pwm
+
+    def set_auto(self, n):
+        """Back to the hardware curve. Full speed first: auto holds the last output."""
+        self._role(n)
+        if self._try_int(self._p(n, "enable")) == 1:
+            self._write(n, "", 255)
+            self._write(n, "enable", 5)
+
+    def release_all(self):
+        for n in self.manual_headers():
+            self.set_auto(n)
+
+    def guard(self):
+        """Thermal override: manual headers go to full speed when hot. Returns the headers it forced."""
+        manual = self.manual_headers()
+        if not manual or not self._hot():
+            return []
+        forced = [n for n in manual if self._try_int(self._p(n)) != 255]
+        for n in forced:
+            self._write(n, "", 255)
+        return forced
+
+    def set_mode(self, n, mode):
+        """0 = DC (3-pin), 1 = PWM (4-pin). The chip may refuse (EINVAL seen on headers 1/3/5/6)."""
+        if self._role(n) == "pump":
+            raise Refused("the pump header mode stays as it is")
+        try:
+            self._write(n, "mode", mode)
+        except (OSError, ValueError) as e:
+            raise Failed(f"pwm{n}_mode refused by the chip ({e}); the BIOS Q-Fan setting may own it") from e
+
+    def set_curve(self, n, points_c):
+        """Write a 5-point curve [(celsius, pwm)] through the profile validator and the ordered writer."""
+        role = self._role(n)
+        pts = [(int(t), int(p)) for t, p in points_c]
+        profiles.validate(role, pts)
+        cur = self.read_header(n)
+        plan = self._plan({n: {"temp_sel": cur["temp_sel"], "points": [[t * 1000, p] for t, p in pts]}})
+        if not plan:
+            return
+        self._ensure_snapshot({n})
+        core.save_json(state_path(), {"managed": True, "profile": "custom"})
+        self._execute(plan)
+
     def status(self):
         labels = hwmon.temp_labels(self.io, self.chip)
         by_index = {n: label for label, n in labels.items()}
@@ -319,7 +411,7 @@ class PcNct6798(core.Backend):
                 "rpm": rpm,
                 # 3-pin fans report no rpm, so rpm 0 on an ignored header is not proof it is empty.
                 "tach": not (rpm == 0 and n in self.ignore),
-                "pwm": self._try_int(self._p(n)), "enable": h["enable"],
+                "pwm": self._try_int(self._p(n)), "enable": h["enable"], "mode": h["mode"],
                 "temp_sel": h["temp_sel"], "source_label": by_index.get(h["temp_sel"]),
                 "points": [[t / 1000, p] for t, p in h["points"]],
             })

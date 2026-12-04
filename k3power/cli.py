@@ -40,6 +40,7 @@ def build_parser():
     sub.add_parser("snapshot")
     sub.add_parser("root-script")
     sub.add_parser("tui")
+    sub.add_parser("release")  # every manual fan back to its hardware curve
     return p
 
 
@@ -102,6 +103,12 @@ def main(argv=None, io=None, gpu_reader=None):
                 return hook(args.sysfs)
             from . import tui
             return tui.run(backend, args.sysfs)
+        if args.cmd == "release":
+            if not hasattr(backend, "release_all"):
+                raise core.Refused("release is not supported on this backend")
+            backend.release_all()
+            print("OK: all fans on their hardware curves")
+            return 0
         if args.cmd == "status":
             st = backend.status()
             print(json.dumps(st, indent=2) if args.json or st.get("backend") != "pc_nct6798" else _status_text(st))

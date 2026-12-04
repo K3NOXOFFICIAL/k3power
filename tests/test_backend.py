@@ -41,7 +41,7 @@ class StatusAndDryRun(SandboxTest):
         self.assertEqual(set(st), {"host", "backend", "chip", "managed", "profile", "fans", "temps", "cpu"})
         self.assertEqual(st["backend"], "pc_nct6798")
         self.assertEqual(len(st["fans"]), 7)
-        self.assertEqual(set(st["fans"][0]), {"n", "role", "rpm", "tach", "pwm", "enable", "temp_sel",
+        self.assertEqual(set(st["fans"][0]), {"n", "role", "rpm", "tach", "pwm", "enable", "mode", "temp_sel",
                                               "source_label", "points"})
         self.assertEqual([f["tach"] for f in st["fans"]], [False, True, False, True, False, False, True])
         fan7 = st["fans"][6]
@@ -310,15 +310,18 @@ class ApplyRestore(SandboxTest):
             self.assertEqual(self.cli(*args, io=io)[0], 0)
         self.assertTrue(io.writes)
         self.assertEqual([n for n in io.names() if n.endswith("_mode")], [])
+        b = PcNct6798(str(self.sys.root), io=io, gpu_reader=list)
+        with self.assertRaises(Refused):  # since 2026-12-04 mode is writable, but only 0/1 on managed headers
+            b._write(2, "mode", 2)
         with self.assertRaises(Refused):
-            PcNct6798(str(self.sys.root), io=io, gpu_reader=list)._write(2, "mode", 1)
+            b._write(1, "mode", 1)
 
     def test_hard_stop_write_guard(self):
         b = PcNct6798(str(self.sys.root), io=self.io, gpu_reader=list)
         with self.assertRaises(Refused):
             b._write(1, "auto_point1_pwm", 255)
-        with self.assertRaises(Refused):
-            b._write(2, "enable", 5)
+        with self.assertRaises(Refused):  # enable only takes 1 (manual) or 5 (SmartFan IV)
+            b._write(2, "enable", 2)
         with self.assertRaises(Refused):
             b._write(7, "", 100)
         self.assertEqual(self.io.writes, [])

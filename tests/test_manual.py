@@ -1,0 +1,123 @@
+"""Manual fan controls (Keno's yes 2026-12-04): floors, thermal override, release, mode, curve edits."""
+import unittest
+
+from fakesys import RecordingIO, SandboxTest
+from k3power import hwmon, profiles
+from k3power.backends.pc_nct6798 import PcNct6798
+from k3power.core import Failed, Refused
+
+
+class ManualControls(SandboxTest):
+    def backend(self, io=None):
+        return PcNct6798(str(self.sys.root), io=io or self.io, gpu_reader=list, out=lambda *_: None)
+
+    def source_temp(self, celsius, label="PECI Agent 0"):
+        b = self.backend()
+        n = hwmon.temp_labels(b.io, b.chip)[label]
+        self.sys.set(f"temp{n}_input", int(celsius * 1000))
+
+    def test_manual_writes_enable_then_pwm(self):
+        self.source_temp(40)
+        self.assertEqual(self.backend().set_manual(4, 150), 150)
+        self.assertEqual(self.io.names(), ["pwm4_enable", "pwm4"])
+        self.assertEqual((self.sys.get("pwm4_enable"), self.sys.get("pwm4")), (1, 150))
+
+    def test_radiator_fan_never_goes_below_its_floor(self):
+        self.source_temp(40)
+        self.assertEqual(self.backend().set_manual(4, 0), profiles.ROLE_FLOORS["cpu"])
+
+    def test_case_fan_off_only_when_cool(self):
+        self.source_temp(40)
+        b = self.backend()
+        self.assertEqual(b.set_manual(2, 0), 0)
+        self.source_temp(70)
+        self.assertEqual(b.set_manual(2, 0), profiles.ROLE_FLOORS["case"])
+
+    def test_hot_forces_full_speed(self):
+        self.source_temp(85)
+        self.assertEqual(self.backend().set_manual(4, 100), 255)
+
+    def test_no_trustworthy_sensor_counts_as_hot(self):
+        self.source_temp(127, "PECI Agent 0")
+        self.source_temp(127, "CPUTIN")
+        self.assertEqual(self.backend().set_manual(4, 100), 255)
+
+    def test_pump_and_unmanaged_headers_are_refused_without_writes(self):
+        b = self.backend()
+        for call in (lambda: b.set_manual(7, 100), lambda: b.set_manual(3, 100),
+                     lambda: b.set_mode(7, 1), lambda: b.set_mode(3, 1),
+                     lambda: b.set_curve(3, [(20, 100)] * 5), lambda: b.set_auto(3)):
+            with self.assertRaises(Refused):
+                call()
+        self.assertEqual(self.io.writes, [])
+
+    def test_base_pwm_is_only_written_in_manual_mode(self):
+        with self.assertRaises(Refused):
+            self.backend()._write(4, "", 100)
+        self.assertEqual(self.io.writes, [])
+
+    def test_set_auto_goes_full_speed_then_back_to_the_hardware_curve(self):
+        self.source_temp(40)
+        self.backend().set_manual(4, 100)
+        io2 = RecordingIO()
+        self.backend(io2).set_auto(4)
+        self.assertEqual(io2.names(), ["pwm4", "pwm4_enable"])
+        self.assertEqual([v for _, v in io2.writes], [255, 5])
+        io3 = RecordingIO()
+        self.backend(io3).set_auto(4)
+        self.assertEqual(io3.writes, [])
+
+    def test_release_all_returns_every_manual_fan(self):
+        self.source_temp(40)
+        b = self.backend()
+        b.set_manual(2, 120)
+        b.set_manual(4, 120)
+        self.assertEqual(b.manual_headers(), [2, 4])
+        b.release_all()
+        self.assertEqual(b.manual_headers(), [])
+        self.assertEqual((self.sys.get("pwm2_enable"), self.sys.get("pwm4_enable")), (5, 5))
+
+    def test_guard_forces_full_speed_only_when_hot_and_manual(self):
+        self.source_temp(40)
+        b = self.backend()
+        self.assertEqual(b.guard(), [])
+        b.set_manual(4, 100)
+        self.assertEqual(b.guard(), [])
+        self.source_temp(85)
+        self.assertEqual(b.guard(), [4])
+        self.assertEqual(self.sys.get("pwm4"), 255)
+        self.assertEqual(b.guard(), [])  # already at full speed
+
+    def test_set_mode_writes_only_the_mode(self):
+        b = self.backend()
+        b.set_mode(4, 0)
+        self.assertEqual(self.io.names(), ["pwm4_mode"])
+        self.assertEqual(self.sys.get("pwm4_mode"), 0)
+        with self.assertRaises(Refused):
+            b.set_mode(4, 5)
+
+    def test_set_mode_reports_a_chip_refusal(self):
+        with self.assertRaises(Failed) as ctx:
+            self.backend(RecordingIO(fail_on_write=1)).set_mode(4, 0)
+        self.assertIn("refused by the chip", str(ctx.exception))
+
+    def test_set_curve_writes_only_curve_registers(self):
+        self.backend().set_curve(2, profiles.curve("balanced", "case"))
+        self.assertTrue(self.io.writes)
+        self.assertTrue(all(n.startswith("pwm2_auto_point") for n in self.io.names()), self.io.names())
+
+    def test_invalid_curve_is_refused_before_any_write(self):
+        bad = [(20, 0), (40, 0), (60, 0), (70, 0), (80, 255)]
+        with self.assertRaises(profiles.InvariantError):
+            self.backend().set_curve(4, bad)
+        self.assertEqual(self.io.writes, [])
+
+    def test_cli_release(self):
+        self.source_temp(40)
+        self.backend().set_manual(4, 100)
+        self.assertEqual(self.cli("release")[0], 0)
+        self.assertEqual(self.sys.get("pwm4_enable"), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
