@@ -32,6 +32,19 @@ class TuiTest(SandboxTest):
         for name in profiles.PROFILES:
             self.assertIn(name, text)
 
+    def test_render_shows_every_fan_header_and_every_sensor(self):
+        ui = self.ui()
+        text = "\n".join(s for s, _, _ in tui.render_lines(ui, 160))
+        for n in range(1, 8):
+            self.assertIn(f"fan{n} ", text)
+        self.assertTrue(ui.sensors)
+        for n, label, _ in ui.sensors:
+            self.assertIn(f"temp{n} ", text)
+
+    def test_sensors_are_read_only(self):
+        self.ui()
+        self.assertEqual(self.io.writes, [])
+
     def test_render_truncates_to_width(self):
         self.assertTrue(all(len(s) < 40 for s, _, _ in tui.render_lines(self.ui(), 40)))
 

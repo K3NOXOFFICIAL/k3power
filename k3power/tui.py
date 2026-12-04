@@ -8,8 +8,9 @@ import curses
 import threading
 import time
 
-from . import core, profiles
+from . import core, hwmon, profiles
 
+BOGUS_C = 120  # unconnected AUXTIN inputs read 127 C
 BAR_FULL, BAR_EMPTY = "█", "░"
 TEMP_WARN_C, TEMP_HOT_C = 80, 88  # same colour thresholds as zenpower
 REFRESH_S = 1.5
@@ -34,13 +35,24 @@ class Ui:
         self.backend, self.sel, self.msg = backend, 0, "ready"
         self.confirm = None  # (kind, arg) waiting for y/Enter
         self.pending = None  # (kind, arg) to run
-        self.log, self.st, self.busy = [], {}, False
+        self.log, self.st, self.busy, self.sensors = [], {}, False, []
 
     def refresh(self):
         try:
             self.st = self.backend.status()
+            self.sensors = self._read_sensors()
         except (OSError, ValueError, core.Refused, core.Failed) as e:
             self.msg = f"FAIL  status: {e}"
+
+    def _read_sensors(self):
+        """Every temp input of the chip as (index, label, celsius or None). Read-only."""
+        b = self.backend
+        try:
+            labels = hwmon.temp_labels(b.io, b.chip)
+            temps = hwmon.read_all_temps(b.io, b.chip)
+        except (OSError, ValueError, AttributeError):
+            return []
+        return sorted((n, label, temps.get(n)) for label, n in labels.items())
 
     def key(self, k):
         """Handle one key. Returns False when the UI should quit."""
@@ -103,7 +115,8 @@ def _fan_line(f):
     pwm = f["pwm"]
     pct = f" ({round(pwm * 100 / 255):3d}%)" if pwm is not None else ""
     curve = " ".join(f"{t:g}:{p}" for t, p in f["points"])
-    return f"  fan{f['n']} {str(f['role']):8} {rpm}  pwm {pwm}{pct}  src {f['source_label']}  | {curve}"
+    return (f"  fan{f['n']} {str(f['role'] or '-'):8} {rpm}  pwm {pwm}{pct}  en {f['enable']}"
+            f"  src {f['source_label']}  | {curve}")
 
 
 def render_lines(ui, width=100):
@@ -128,10 +141,19 @@ def render_lines(ui, width=100):
     c = st["cpu"]
     out.append((f"      PL1 {c['pl1_w']} W  governor {c['governor']}  EPP {c['epp']}", "dim", None))
     out.append(("", "plain", None))
+    out.append(("SENSORS", "bold", None))
+    for n, label, v in ui.sensors:
+        if v is None:
+            out.append((f"  temp{n} {label:16}   n/a", "dim", None))
+        elif v >= BOGUS_C:
+            out.append((f"  temp{n} {label:16} {v:5.1f}C  (unconnected input)", "dim", None))
+        else:
+            out.append((f"  temp{n} {label:16} {v:5.1f}C {bar(v, 20, 100, 20)}", "temp", v))
+    out.append(("", "plain", None))
     out.append(("FANS", "bold", None))
     for f in st["fans"]:
-        if f["role"] not in (None, "ignored"):
-            out.append((_fan_line(f), "plain", None))
+        managed = f["role"] not in (None, "ignored")
+        out.append((_fan_line(f), "plain" if managed else "dim", None))
     out.append(("", "plain", None))
     out.append(("PROFILE", "bold", None))
     for i, (kind, arg) in enumerate(rows()):
