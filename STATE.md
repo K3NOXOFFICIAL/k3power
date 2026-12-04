@@ -28,3 +28,7 @@
 - NOT done: independent review (the Agent tool was blocked by a hook that rewrites prompts); copy to the laptop and a real-terminal run there (needs Keno's yes, writes on kenos-laptop); zenbook negative gate was only partly conclusive (errors, not assertion failures); daemon/systemd unit; PC fan curves still need the reboot + post_reboot.sh; nothing merged or pushed.
 
 - Merge notes and checklist: docs/PR-tui-zenbook.md. Laptop run done 2026-12-04 (status JSON + TUI draw + q exit from /dev/shm, copy removed).
+
+## Update 2026-12-04 late: manual fan controls (Keno said yes, relaxes SPEC v0)
+- feat/zenbook 6b15a2c + 13f59f1: backend set_manual/set_auto/release_all/guard/set_mode/set_curve (managed headers only, enable 1/5, mode 0/1, base pwm only in manual). Floors: radiator never below cpu floor, case fan 0 only below 55 C, 255 at/above 80 C or with no trusted sensor, pump untouched. TUI: fan rows (m manual/auto, +/- duty, 0 off, d DC/PWM, c curve editor), guard every 1 s, release to auto on exit/SIGTERM. `k3power release` = every manual fan back to auto (use after a crash). 174 tests green. Not run on real fans (no live writes yet).
+- Headers 1/3/5/6 stay unmanaged: name them under roles in ~/.config/k3power/pc.json to control them. A kill -9 leaves manual fans at their last duty: run `k3power release`.
