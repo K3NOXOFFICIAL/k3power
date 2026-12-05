@@ -12,6 +12,7 @@ import threading
 import time
 
 from . import core, hwmon, profiles
+from .backends.pc_nct6798 import TARGET_FULL_MAX_C, TARGET_GAP_C, TARGET_QUIET_C
 
 BOGUS_C = 120  # unconnected AUXTIN inputs read 127 C
 BAR_FULL, BAR_EMPTY = "█", "░"
@@ -19,6 +20,7 @@ TEMP_WARN_C, TEMP_HOT_C = 80, 88  # same colour thresholds as zenpower
 REFRESH_S = 1.0  # also the thermal-guard period for manual fans
 HELP = "j/k move  Enter/y apply  v verify  m manual  +/- duty  0 off  d DC/PWM  c curve  r refresh  q quit"
 FAN_KEYS = {ord(c) for c in "m+=-_0dc"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
+TARGET_KEYS = {curses.KEY_LEFT, curses.KEY_RIGHT, ord("["), ord("]")}
 
 
 def bar(v, lo, hi, width):
@@ -28,9 +30,9 @@ def bar(v, lo, hi, width):
     return BAR_FULL * n + BAR_EMPTY * (width - n)
 
 
-def rows(managed=()):
+def rows(managed=(), locks=()):
     return ([("profile", n) for n in profiles.PROFILES] + [("fan", n) for n in managed]
-            + [("verify", None), ("restore", None)])
+            + [("target", None)] + [("lock", n) for n in locks] + [("verify", None), ("restore", None)])
 
 
 class Ui:
@@ -42,6 +44,7 @@ class Ui:
         self.pending = None  # (kind, arg) to run
         self.log, self.st, self.busy, self.sensors = [], {}, False, []
         self.curve = None  # curve editor: {'n', 'i', 'pts'}
+        self.target = {"quiet": 60, "full": 70}  # temp target, applied through backend.target on confirm
 
     def refresh(self):
         try:
@@ -55,7 +58,8 @@ class Ui:
 
     def rows(self):
         managed = [f["n"] for f in self.st.get("fans", []) if f["role"] not in (None, "ignored")]
-        return rows(managed)
+        locks = list(self.st.get("unlock", {}))
+        return rows(managed, locks)
 
     def _fan_key(self, k, n):
         f = next((x for x in self.st.get("fans", []) if x["n"] == n), None)
@@ -153,12 +157,31 @@ class Ui:
             self.pending = ("verify", None)
         elif kind == "fan" and k in FAN_KEYS:
             self._fan_key(k, arg)
+        elif kind == "target" and k in TARGET_KEYS:
+            self._target_key(k)
+        elif kind == "target" and k in (10, 13, curses.KEY_ENTER):
+            self.confirm = ("target", (self.target["quiet"], self.target["full"]))
+        elif kind == "lock" and k in (10, 13, curses.KEY_ENTER):
+            self.msg = "root-only knob: the NEEDS KENO script (k3power root-script) grants group write"
         elif k in (10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT):
             if kind == "verify":
                 self.pending = ("verify", None)
             else:
                 self.confirm = ("apply" if kind == "profile" else "restore", arg)
         return True
+
+    def _target_key(self, k):
+        t = self.target
+        if k == curses.KEY_LEFT:
+            t["quiet"] = max(TARGET_QUIET_C[0], t["quiet"] - 5)
+        elif k == curses.KEY_RIGHT:
+            t["quiet"] = min(TARGET_QUIET_C[1], TARGET_FULL_MAX_C - TARGET_GAP_C, t["quiet"] + 5)
+        elif k == ord("["):
+            t["full"] = max(t["quiet"] + TARGET_GAP_C, t["full"] - 1)
+        else:
+            t["full"] = min(TARGET_FULL_MAX_C, t["full"] + 1)
+        t["full"] = max(t["full"], t["quiet"] + TARGET_GAP_C)
+        self.msg = f"target: quiet below {t['quiet']} C, full at {t['full']} C (Enter applies)"
 
     def run_pending(self):
         """Run the queued action synchronously through the backend. Never raises."""
@@ -175,6 +198,8 @@ class Ui:
                 rc = self.backend.restore()
             elif kind == "verify":
                 rc = self.backend.verify()
+            elif kind == "target":
+                rc = self.backend.target(arg[0], arg[1])
             else:
                 rc = 0
                 out.append(self._manual_action(kind, arg))
@@ -241,7 +266,10 @@ def render_lines(ui, width=100):
     for i, (kind, arg) in enumerate(ui.rows()):
         label = {"profile": f"{arg}" + ("   <- active" if arg == st.get("profile") else ""),
                  "fan": f"fan{arg} controls: m manual/auto  +/- duty  0 off  d DC/PWM  c curve",
-                 "verify": "verify fans follow the curve", "restore": "restore saved snapshot"}[kind]
+                 "verify": "verify fans follow the curve", "restore": "restore saved snapshot",
+                 "target": f"temp target: quiet below {ui.target['quiet']} C, full at {ui.target['full']} C"
+                           "  (left/right quiet, [ ] full, Enter applies)",
+                 "lock": _lock_text(arg, ui.st.get("unlock", {}).get(arg))}[kind]
         out.append((f"  {'>' if i == ui.sel else ' '} {label}", "sel" if i == ui.sel else "plain", None))
     for line in ui.log[-6:]:
         out.append((f"    {line}", "dim", None))
@@ -256,7 +284,18 @@ def render_lines(ui, width=100):
     return [(s[: max(0, width - 1)], a, v) for s, a, v in out]
 
 
+def _lock_text(name, knob):
+    if knob is None:
+        return f"unlock {name}"
+    if not knob.get("present"):
+        return f"unlock {name}: not on this machine"
+    state = "writable (group rule applied)" if knob.get("writable") else "locked (root-only)"
+    return f"unlock {name}: {state}, now {knob.get('value')}"
+
+
 def _confirm_text(kind, arg):
+    if kind == "target":
+        return f"write temp target on managed fans: quiet below {arg[0]} C, full at {arg[1]} C"
     if kind == "apply":
         return f"apply {arg}"
     if kind == "restore":
