@@ -17,6 +17,8 @@ usermod -aG k3power "${SUDO_USER:?run with sudo}"
 cat > /etc/tmpfiles.d/k3power.conf <<'EOF'
 z /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 0664 root k3power -
 z /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference 0664 root k3power -
+z /sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw 0664 root k3power -
+z /sys/devices/system/cpu/intel_pstate/no_turbo 0664 root k3power -
 EOF
 systemd-tmpfiles --create /etc/tmpfiles.d/k3power.conf
 # GPU fans: changing them needs root/NVML (nvidia-settings Coolbits or an NVML daemon).
@@ -41,6 +43,12 @@ def build_parser():
     sub.add_parser("root-script")
     sub.add_parser("tui")
     sub.add_parser("release")  # every manual fan back to its hardware curve
+    tg = sub.add_parser("target", help="quiet up to a temperature, then ramp linearly to 255")
+    tg.add_argument("quiet_below_c", type=int)
+    tg.add_argument("full_at_c", type=int)
+    tg.add_argument("--header", type=int, action="append", dest="headers", help="managed header (repeatable)")
+    tg.add_argument("--quiet-pwm", type=int, help="pwm held while quiet (default: header's lowest current point)")
+    tg.add_argument("--dry-run", action="store_true")
     return p
 
 
@@ -65,6 +73,9 @@ def _status_text(st):
     lines.append(f"  source {t['source']['label']} {t['source']['c']} C, "
                  f"coretemp {t['coretemp_package_c']} C, gpus {t['gpus']}")
     lines.append(f"  PL1 {c['pl1_w']} W PL2 {c['pl2_w']} W governor {c['governor']} EPP {c['epp']}")
+    for name, knob in (st.get("unlock") or {}).items():
+        state = "missing" if not knob["present"] else ("writable" if knob["writable"] else "locked")
+        lines.append(f"  unlock {name:8} {state} {knob.get('value') or ''}".rstrip())
     return "\n".join(lines)
 
 
@@ -109,6 +120,11 @@ def main(argv=None, io=None, gpu_reader=None):
             backend.release_all()
             print("OK: all fans on their hardware curves")
             return 0
+        if args.cmd == "target":
+            if not hasattr(backend, "target"):
+                raise core.Refused("target is not supported on this backend")
+            return backend.target(args.quiet_below_c, args.full_at_c, headers=args.headers,
+                                  quiet_pwm=args.quiet_pwm, dry_run=args.dry_run)
         if args.cmd == "status":
             st = backend.status()
             print(json.dumps(st, indent=2) if args.json or st.get("backend") != "pc_nct6798" else _status_text(st))

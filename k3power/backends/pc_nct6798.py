@@ -1,6 +1,9 @@
 """nct6798 SmartFan IV backend. Programs the hardware curves. Manual fan control (pwmN_enable 1, base
 pwm, pwmN_mode) exists since 2026-12-04, with Keno's explicit yes, for managed headers only."""
 
+import os
+from pathlib import Path
+
 from .. import core, cpu, hwmon, profiles
 from ..core import Failed, Refused
 
@@ -12,6 +15,16 @@ WRITABLE = {"temp_sel", "step_up_time", "step_down_time", "enable", "mode", ""} 
 ALLOWED_VALUES = {"enable": {1, 5}, "mode": {0, 1}}  # 1 manual, 5 SmartFan IV; 0 DC (3-pin), 1 PWM (4-pin)
 MANUAL_HOT_C = 80  # manual headers go to full speed at or above this source temp
 CASE_OFF_MAX_C = 55  # the case fan may be switched off only below this
+TARGET_QUIET_C = (40, 75)  # quiet_below_c bounds for `k3power target`
+TARGET_GAP_C = 5  # full_at_c is at least this far above quiet_below_c
+TARGET_FULL_MAX_C = 79  # the last point is 255 at MANUAL_HOT_C, so the ramp ends below it
+RAMP_TOP_PWM = 255
+UNLOCK_KNOBS = {  # root-only knobs: k3power only reads them, root-script prints the group rule
+    "pl1_uw": "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw",
+    "pl2_uw": "sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw",
+    "epp": "sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference",
+    "no_turbo": "sys/devices/system/cpu/intel_pstate/no_turbo",
+}
 DEFAULT_CONFIG = {"chip": CHIP, "roles": {"2": "case", "4": "cpu", "7": "pump"},
                   "ignore": [1, 3, 5, 6], "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
 STEP_ATTRS = ("step_up_time", "step_down_time")
@@ -95,6 +108,25 @@ def _old_value(cur, attr):
         m, kind = int(attr[10]), attr.rsplit("_", 1)[1]
         return cur["points"][m - 1][0 if kind == "temp" else 1]
     return cur[attr]
+
+
+def target_points(quiet_below_c, full_at_c, quiet_pwm):
+    """Five-point curve: hold quiet_pwm up to quiet_below_c, ramp linearly to 255 at full_at_c, 255 after.
+    Floors and hot-temperature rules are checked by profiles.validate, not here."""
+    lo, hi = TARGET_QUIET_C
+    if not lo <= quiet_below_c <= hi:
+        raise Refused(f"quiet_below_c must be {lo}..{hi} C, got {quiet_below_c}")
+    if not quiet_below_c + TARGET_GAP_C <= full_at_c <= TARGET_FULL_MAX_C:
+        raise Refused(f"full_at_c must be {quiet_below_c + TARGET_GAP_C}..{TARGET_FULL_MAX_C} C, got {full_at_c}")
+    if not 0 <= quiet_pwm <= RAMP_TOP_PWM:
+        raise Refused(f"quiet_pwm must be 0..{RAMP_TOP_PWM}, got {quiet_pwm}")
+    return [
+        (quiet_below_c - 10, quiet_pwm),
+        (quiet_below_c, quiet_pwm),
+        ((quiet_below_c + full_at_c) // 2, (quiet_pwm + RAMP_TOP_PWM) // 2),
+        (full_at_c, RAMP_TOP_PWM),
+        (MANUAL_HOT_C, RAMP_TOP_PWM),
+    ]
 
 
 @core.register
@@ -397,6 +429,52 @@ class PcNct6798(core.Backend):
         core.save_json(state_path(), {"managed": True, "profile": "custom"})
         self._execute(plan)
 
+    def target(self, quiet_below_c, full_at_c, headers=None, quiet_pwm=None, dry_run=False):
+        """Curve shaping for managed headers. Writes only through set_curve, so its validator and write order apply.
+        quiet_pwm defaults to each header's current lowest point."""
+        plans = {}
+        for n in headers or self._targetable():
+            role = self._role(n)
+            if role == "pump":
+                raise Refused("the pump keeps its hardware curve")
+            if self._try_int(self._p(n, "enable")) == 1:
+                raise Refused(f"header {n} is in manual mode: run k3power release first")
+            qp = quiet_pwm if quiet_pwm is not None else self.read_header(n)["points"][0][1]
+            pts = target_points(quiet_below_c, full_at_c, qp)
+            try:
+                profiles.validate(role, pts)
+            except profiles.InvariantError as e:
+                raise Refused(f"header {n} ({role}): {e}") from e
+            plans[n] = pts
+        for n, pts in plans.items():
+            self.out(f"header {n} ({self.roles[n]}): " + " ".join(f"{t}C:{p}" for t, p in pts))
+        if dry_run:
+            self.out("dry run: nothing written")
+            return 0
+        for n, pts in plans.items():
+            self.set_curve(n, pts)
+        self.out("OK: target applied")
+        return 0
+
+    def _targetable(self):
+        return [n for n in sorted(self.roles) if self.roles[n] != "pump"]
+
+    def unlock_status(self):
+        """Read-only: which root-only knobs exist, their value, and whether this process can write them now."""
+        out = {}
+        for name, rel in UNLOCK_KNOBS.items():
+            path = Path(self.root) / rel
+            if not path.exists():
+                out[name] = {"path": str(path), "present": False}
+                continue
+            try:
+                value = self.io.read(str(path))
+            except OSError:
+                value = None
+            out[name] = {"path": str(path), "present": True, "value": value,
+                         "writable": os.access(path, os.W_OK)}
+        return out
+
     def status(self):
         labels = hwmon.temp_labels(self.io, self.chip)
         by_index = {n: label for label, n in labels.items()}
@@ -424,6 +502,7 @@ class PcNct6798(core.Backend):
             "temps": {"source": {"label": src, "index": src_n, "c": temps.get(src_n)},
                       "coretemp_package_c": self._coretemp(), "gpus": self.gpu_reader()},
             "cpu": cpu.read_cpu(self.root),
+            "unlock": self.unlock_status(),
         }
 
     def _coretemp(self):
