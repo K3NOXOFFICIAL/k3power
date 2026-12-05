@@ -4,6 +4,7 @@ Rendering (render_lines) and key handling (Ui.key) use no curses calls, so tests
 All hardware actions go through the backend's own apply/restore/verify: the TUI has no write path.
 """
 
+import contextlib
 import curses
 import signal
 import sys
@@ -327,13 +328,15 @@ class App:
                 last = time.monotonic()
 
 
-def run(backend, sysfs_root="/"):
-    """Run the TUI. Manual fans always go back to their hardware curve on exit, also on SIGTERM/SIGHUP."""
-    old = {sig: signal.signal(sig, lambda *_: sys.exit(0)) for sig in (signal.SIGTERM, signal.SIGHUP)}
+EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+@contextlib.contextmanager
+def release_on_exit(backend):
+    """Manual fans go back to their hardware curve however the block ends: return, error, SIGTERM or SIGHUP."""
+    old = {sig: signal.signal(sig, lambda *_: sys.exit(0)) for sig in EXIT_SIGNALS}
     try:
-        curses.wrapper(lambda scr: App(scr, backend).loop())
-    except curses.error as e:
-        raise core.Refused(f"the TUI needs a terminal ({e})")
+        yield
     finally:
         for sig, handler in old.items():
             signal.signal(sig, handler)
@@ -343,4 +346,13 @@ def run(backend, sysfs_root="/"):
                 release()
             except (OSError, core.Failed, core.Refused, profiles.InvariantError) as e:
                 print(f"WARNING: a fan may still be in manual mode ({e}). Run: k3power release", file=sys.stderr)
+
+
+def run(backend, sysfs_root="/"):
+    """Run the TUI. Manual fans always go back to their hardware curve on exit, also on SIGTERM/SIGHUP."""
+    with release_on_exit(backend):
+        try:
+            curses.wrapper(lambda scr: App(scr, backend).loop())
+        except curses.error as e:
+            raise core.Refused(f"the TUI needs a terminal ({e})")
     return 0
