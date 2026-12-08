@@ -32,3 +32,11 @@
 ## Update 2026-12-04 late: manual fan controls (Keno said yes, relaxes SPEC v0)
 - feat/zenbook 6b15a2c + 13f59f1: backend set_manual/set_auto/release_all/guard/set_mode/set_curve (managed headers only, enable 1/5, mode 0/1, base pwm only in manual). Floors: radiator never below cpu floor, case fan 0 only below 55 C, 255 at/above 80 C or with no trusted sensor, pump untouched. TUI: fan rows (m manual/auto, +/- duty, 0 off, d DC/PWM, c curve editor), guard every 1 s, release to auto on exit/SIGTERM. `k3power release` = every manual fan back to auto (use after a crash). 174 tests green. Not run on real fans (no live writes yet).
 - Headers 1/3/5/6 stay unmanaged: name them under roles in ~/.config/k3power/pc.json to control them. A kill -9 leaves manual fans at their last duty: run `k3power release`.
+
+## Update 2026-12-08: per-fan on/off in the TUI, also for fans without rpm (branch feat/fan-onoff, on feat/k3power-integrated fe320c0)
+- Why: headers 1/3/5/6 report rpm 0 (live: enable 5, mode PWM, pwm 255/110/255/255) and sat in `ignore`, so the TUI gave them no row.
+- New `aux` class (config key `aux`, default = `ignore` list; `"aux": []` opts out): manual enable (1/5) and duty only, same floors (51; 0 only below 55 C source), full speed at 80 C or no trusted sensor, 1 s guard, release on exit. No curve, temp_sel, mode, step, profile, snapshot or target writes (`_write` refuses them).
+- TUI: every fan row has `o` = on/off (off asks y/Enter, `o` again = back to the hardware curve); aux rows have no `d`/`c`. A refused off (radiator floor 64, heat) says so. `status()` fans carry `aux: bool`; role stays "ignored" (contract kept).
+- Tests: 208 OK (was 200). Negative gate: source set aside, 8 tests fail/error; restored, all pass. Old tests updated for the new contract: status key set, "header 3 has no row", "header 3 refused" (now opt-out via `aux: []`).
+- Read-only render on the real chip OK (fans 1/3/5/6 show "aux ... no tach"). NO live write done.
+- Open: independent review; live smoke of `o` on the no-tach fan (needs Keno's yes; do it with source below 55 C and watch the case/CPU temps); merge into feat/k3power-integrated; nothing pushed.

@@ -5,8 +5,8 @@ import unittest
 from unittest import mock
 
 from fakesys import FakeSys, RecordingIO, SandboxTest
-from k3power import cli, hwmon, profiles, tui
-from k3power.backends.pc_nct6798 import PcNct6798
+from k3power import cli, core, hwmon, profiles, tui
+from k3power.backends.pc_nct6798 import DEFAULT_CONFIG, PcNct6798, config_path
 
 ENTER, DOWN = 10, curses.KEY_DOWN
 
@@ -162,7 +162,48 @@ class FanControlKeys(TuiHelpers):
         rows = self.ui().rows()
         for n in (2, 4, 7):
             self.assertIn(("fan", n), rows)
-        self.assertNotIn(("fan", 3), rows)
+
+    def test_no_tach_aux_headers_get_a_row_unless_opted_out(self):
+        for n in (1, 3, 5, 6):
+            self.assertIn(("fan", n), self.ui().rows())
+        core.save_json(config_path(), {**DEFAULT_CONFIG, "aux": []})
+        for n in (1, 3, 5, 6):
+            self.assertNotIn(("fan", n), self.ui().rows())
+
+    def test_o_switches_a_no_tach_fan_off_and_on(self):
+        self.set_source_temp(40)
+        ui = self.fan_ui(3)
+        ui.key(ord("o"))
+        self.assertEqual(ui.confirm, ("manual", (3, 0)))
+        ui.key(ord("y"))
+        ui.run_pending()
+        self.assertEqual((self.sys.get("pwm3_enable"), self.sys.get("pwm3")), (1, 0))
+        self.assertTrue(ui.msg.startswith("OK") and "(off)" in ui.msg, ui.msg)
+        line = next(s for s, _, _ in tui.render_lines(ui) if s.lstrip().startswith("fan3"))
+        self.assertIn("no tach", line)
+        self.assertIn("OFF", line)
+        ui.key(ord("o"))  # already off: on = back to the hardware curve
+        self.assertEqual(ui.pending, ("auto", 3))
+        ui.run_pending()
+        self.assertEqual(self.sys.get("pwm3_enable"), 5)
+
+    def test_o_on_the_radiator_fan_says_it_cannot_be_off(self):
+        self.set_source_temp(40)
+        ui = self.fan_ui(4)
+        ui.key(ord("o"))
+        ui.key(ord("y"))
+        ui.run_pending()
+        self.assertEqual(self.sys.get("pwm4"), profiles.ROLE_FLOORS["cpu"])
+        self.assertIn("cannot be off", ui.msg)
+
+    def test_aux_fan_has_no_curve_or_mode_keys(self):
+        ui = self.fan_ui(3)
+        ui.key(ord("d"))
+        self.assertIsNone(ui.confirm)
+        self.assertIn("no curve or mode", ui.msg)
+        ui.key(ord("c"))
+        self.assertIsNone(ui.curve)
+        self.assertEqual(self.io.writes, [])
 
     def test_m_asks_then_goes_manual_and_m_again_returns_to_auto(self):
         self.set_source_temp(40)

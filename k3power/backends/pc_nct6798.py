@@ -25,8 +25,14 @@ UNLOCK_KNOBS = {  # root-only knobs: k3power only reads them, root-script prints
     "epp": "sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference",
     "no_turbo": "sys/devices/system/cpu/intel_pstate/no_turbo",
 }
+# "aux" headers (default: the ignored ones) have no curve of ours and may have no tach. They take only
+# manual duty and on/off through the same floors and thermal guard; curves, modes, profiles and
+# snapshots never touch them. Set "aux": [] in pc.json to take them out of reach again.
+AUX_ROLE = "aux"
+AUX_WRITABLE = {"enable", ""}
 DEFAULT_CONFIG = {"chip": CHIP, "roles": {"2": "case", "4": "cpu", "7": "pump"},
-                  "ignore": [1, 3, 5, 6], "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
+                  "ignore": [1, 3, 5, 6], "aux": [1, 3, 5, 6],
+                  "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
 STEP_ATTRS = ("step_up_time", "step_down_time")
 # Live evidence 2026-12-03: the chip rounds step times up to a 400 ms grid, one step minimum.
 # A write of 1000 reads back 1200 and a write of 0 reads back 400, while the BIOS stock value reads 0.
@@ -149,6 +155,8 @@ class PcNct6798(core.Backend):
         self.ignore = {int(n) for n in self.config.get("ignore", [])}
         self.roles = {int(n): r for n, r in self.config.get("roles", {}).items()
                       if int(n) not in self.ignore}
+        aux = self.config.get("aux", self.config.get("ignore", []))
+        self.aux = {int(n) for n in aux} - set(self.roles)
         self._restoring = set()
 
     def _p(self, n, attr=""):
@@ -172,8 +180,10 @@ class PcNct6798(core.Backend):
             raise Refused(f"hard stop: pwm{n}_{attr} is never written by k3power")
         if attr in ALLOWED_VALUES and value not in ALLOWED_VALUES[attr]:
             raise Refused(f"hard stop: pwm{n}_{attr} only takes {sorted(ALLOWED_VALUES[attr])}, not {value}")
-        if n in self.ignore or n not in (set(self.roles) | self._restoring):
+        if n not in (set(self.roles) | self.aux | self._restoring):
             raise Refused(f"hard stop: header {n} is not managed")
+        if n in self.aux and attr not in AUX_WRITABLE:
+            raise Refused(f"hard stop: pwm{n}_{attr} is never written on a header without a k3power curve")
         if attr == "" and self._try_int(self._p(n, "enable")) != 1:
             raise Refused(f"hard stop: pwm{n} is only written in manual mode")
         path = self._p(n, attr)
@@ -348,12 +358,21 @@ class PcNct6798(core.Backend):
     # -- manual controls (relaxes SPEC v0, Keno's yes 2026-12-04): managed headers only --
 
     def _role(self, n):
+        if n in self.aux:
+            return AUX_ROLE
         if n not in self.roles:
-            raise Refused(f"header {n} is not managed (name it under roles in {config_path()})")
+            raise Refused(f"header {n} is not managed (name it under roles or aux in {config_path()})")
         return self.roles[n]
 
+    def _curve_role(self, n):
+        """Role of a header that may get a curve: aux headers have none, the pump keeps its own."""
+        role = self._role(n)
+        if role == AUX_ROLE:
+            raise Refused(f"header {n} has no k3power curve (on/off and duty only)")
+        return role
+
     def manual_headers(self):
-        return [n for n in sorted(self.roles) if self._try_int(self._p(n, "enable")) == 1]
+        return [n for n in sorted(set(self.roles) | self.aux) if self._try_int(self._p(n, "enable")) == 1]
 
     def _hot(self):
         try:
@@ -375,12 +394,13 @@ class PcNct6798(core.Backend):
         pwm = max(0, min(255, int(pwm)))
         if self._hot():
             floor = 255
-        elif role == "case" and pwm == 0 and self._source()[2] < CASE_OFF_MAX_C:
+        elif role in profiles.CASE_LIKE and pwm == 0 and self._source()[2] < CASE_OFF_MAX_C:
             floor = 0
         else:
             floor = profiles.ROLE_FLOORS.get(role, profiles.STRICT_FLOOR)
         pwm = max(pwm, floor)
-        self._take_over(n)
+        if n not in self.aux:  # aux headers have no curve or snapshot to take over
+            self._take_over(n)
         if self._try_int(self._p(n, "enable")) != 1:
             self._write(n, "enable", 1)
         self._write(n, "", pwm)
@@ -409,8 +429,8 @@ class PcNct6798(core.Backend):
 
     def set_mode(self, n, mode):
         """0 = DC (3-pin), 1 = PWM (4-pin). The chip may refuse (EINVAL seen on headers 1/3/5/6)."""
-        if self._role(n) == "pump":
-            raise Refused("the pump header mode stays as it is")
+        if self._role(n) in ("pump", AUX_ROLE):
+            raise Refused(f"the header {n} mode stays as it is")
         try:
             self._write(n, "mode", mode)
         except (OSError, ValueError) as e:
@@ -418,7 +438,7 @@ class PcNct6798(core.Backend):
 
     def set_curve(self, n, points_c):
         """Write a 5-point curve [(celsius, pwm)] through the profile validator and the ordered writer."""
-        role = self._role(n)
+        role = self._curve_role(n)
         pts = [(int(t), int(p)) for t, p in points_c]
         profiles.validate(role, pts)
         cur = self.read_header(n)
@@ -434,7 +454,7 @@ class PcNct6798(core.Backend):
         quiet_pwm defaults to each header's current lowest point."""
         plans = {}
         for n in headers or self._targetable():
-            role = self._role(n)
+            role = self._curve_role(n)
             if role == "pump":
                 raise Refused("the pump keeps its hardware curve")
             if self._try_int(self._p(n, "enable")) == 1:
@@ -486,9 +506,10 @@ class PcNct6798(core.Backend):
             rpm = self._try_int(self.chip / f"fan{n}_input")
             fans.append({
                 "n": n, "role": self.roles.get(n, "ignored" if n in self.ignore else None),
+                "aux": n in self.aux,  # on/off and duty only; no curve, mode or profile
                 "rpm": rpm,
                 # 3-pin fans report no rpm, so rpm 0 on an ignored header is not proof it is empty.
-                "tach": not (rpm == 0 and n in self.ignore),
+                "tach": not (rpm == 0 and (n in self.ignore or n in self.aux)),
                 "pwm": self._try_int(self._p(n)), "enable": h["enable"], "mode": h["mode"],
                 "temp_sel": h["temp_sel"], "source_label": by_index.get(h["temp_sel"]),
                 "points": [[t / 1000, p] for t, p in h["points"]],

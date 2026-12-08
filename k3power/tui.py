@@ -18,8 +18,8 @@ BOGUS_C = 120  # unconnected AUXTIN inputs read 127 C
 BAR_FULL, BAR_EMPTY = "█", "░"
 TEMP_WARN_C, TEMP_HOT_C = 80, 88  # same colour thresholds as zenpower
 REFRESH_S = 1.0  # also the thermal-guard period for manual fans
-HELP = "j/k move  Enter/y apply  v verify  m manual  +/- duty  0 off  d DC/PWM  c curve  r refresh  q quit"
-FAN_KEYS = {ord(c) for c in "m+=-_0dc"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
+HELP = "j/k move  Enter/y apply  v verify  o on/off  m manual  +/- duty  0 off  d DC/PWM  c curve  r refresh  q quit"
+FAN_KEYS = {ord(c) for c in "m+=-_0dco"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
 TARGET_KEYS = {curses.KEY_LEFT, curses.KEY_RIGHT, ord("["), ord("]")}
 
 
@@ -57,7 +57,7 @@ class Ui:
             self.msg = f"FAIL  status: {e}"
 
     def rows(self):
-        managed = [f["n"] for f in self.st.get("fans", []) if f["role"] not in (None, "ignored")]
+        managed = [f["n"] for f in self.st.get("fans", []) if _controllable(f)]
         locks = list(self.st.get("unlock", {}))
         return rows(managed, locks)
 
@@ -79,8 +79,15 @@ class Ui:
                 return
             step = 5 if k == ord("+") else -5
             self.pending = ("pwm", (n, max(0, min(255, (f["pwm"] or 0) + step))))
+        elif k == ord("o"):
+            if manual and f["pwm"] == 0:
+                self.pending = ("auto", n)  # on: back to the hardware curve
+            else:
+                self.confirm = ("manual", (n, 0))
         elif k == ord("0"):
             self.confirm = ("manual", (n, 0))
+        elif k in (ord("d"), ord("c")) and f.get("aux"):
+            self.msg = f"fan{n} has no curve or mode here: o on/off  m manual  +/- duty"
         elif k == ord("d"):
             self.confirm = ("mode", (n, 0 if f.get("mode") == 1 else 1))
         elif k == ord("c"):
@@ -110,7 +117,10 @@ class Ui:
     def _manual_action(self, kind, arg):
         b = self.backend
         if kind in ("manual", "pwm"):
-            return f"fan{arg[0]} manual, duty {b.set_manual(*arg)}"
+            duty = b.set_manual(*arg)
+            if arg[1] == 0 and duty:
+                return f"fan{arg[0]} cannot be off now (safety floor or heat): duty {duty}"
+            return f"fan{arg[0]} manual, duty {duty}" + (" (off)" if duty == 0 else "")
         if kind == "auto":
             b.set_auto(arg)
             return f"fan{arg} back on its hardware curve"
@@ -217,12 +227,19 @@ class Ui:
         self.refresh()
 
 
+def _controllable(f):
+    """Fans with a row of controls: managed roles, and aux headers (on/off and duty only)."""
+    return f["role"] not in (None, "ignored") or bool(f.get("aux"))
+
+
 def _fan_line(f):
     rpm = f"{f['rpm']:5d} rpm" if f["tach"] and f["rpm"] is not None else "  no tach"
     pwm = f["pwm"]
     pct = f" ({round(pwm * 100 / 255):3d}%)" if pwm is not None else ""
-    curve = " ".join(f"{t:g}:{p}" for t, p in f["points"])
-    return (f"  fan{f['n']} {str(f['role'] or '-'):8} {rpm}  pwm {pwm}{pct}  en {f['enable']} {'PWM' if f.get('mode') == 1 else 'DC'}"
+    off = " OFF" if f["enable"] == 1 and pwm == 0 else ""
+    curve = "no curve: on/off and duty only" if f.get("aux") else " ".join(f"{t:g}:{p}" for t, p in f["points"])
+    role = "aux" if f.get("aux") else str(f["role"] or "-")
+    return (f"  fan{f['n']} {role:8} {rpm}  pwm {pwm}{pct}{off}  en {f['enable']} {'PWM' if f.get('mode') == 1 else 'DC'}"
             f"  src {f['source_label']}  | {curve}")
 
 
@@ -259,13 +276,14 @@ def render_lines(ui, width=100):
     out.append(("", "plain", None))
     out.append(("FANS", "bold", None))
     for f in st["fans"]:
-        managed = f["role"] not in (None, "ignored")
-        out.append((_fan_line(f), "plain" if managed else "dim", None))
+        out.append((_fan_line(f), "plain" if _controllable(f) else "dim", None))
     out.append(("", "plain", None))
     out.append(("PROFILE", "bold", None))
+    aux = {f["n"] for f in st["fans"] if f.get("aux")}
     for i, (kind, arg) in enumerate(ui.rows()):
         label = {"profile": f"{arg}" + ("   <- active" if arg == st.get("profile") else ""),
-                 "fan": f"fan{arg} controls: m manual/auto  +/- duty  0 off  d DC/PWM  c curve",
+                 "fan": (f"fan{arg} (no curve) controls: o on/off  m manual/auto  +/- duty" if arg in aux else
+                         f"fan{arg} controls: o on/off  m manual/auto  +/- duty  d DC/PWM  c curve"),
                  "verify": "verify fans follow the curve", "restore": "restore saved snapshot",
                  "target": f"temp target: quiet below {ui.target['quiet']} C, full at {ui.target['full']} C"
                            "  (left/right quiet, [ ] full, Enter applies)",
@@ -301,7 +319,8 @@ def _confirm_text(kind, arg):
     if kind == "restore":
         return "restore the saved snapshot"
     if kind == "manual":
-        return f"fan{arg[0]} manual at duty {arg[1]} (back to auto when you quit)"
+        what = "OFF (duty 0, only while the CPU is cool)" if arg[1] == 0 else f"manual at duty {arg[1]}"
+        return f"fan{arg[0]} {what} (back to auto when you quit)"
     if kind == "mode":
         return f"fan{arg[0]} to {'PWM (4-pin)' if arg[1] else 'DC (3-pin)'} mode"
     return f"write the fan{arg[0]} curve"

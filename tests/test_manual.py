@@ -2,8 +2,8 @@
 import unittest
 
 from fakesys import RecordingIO, SandboxTest
-from k3power import hwmon, profiles
-from k3power.backends.pc_nct6798 import PcNct6798
+from k3power import core, hwmon, profiles
+from k3power.backends.pc_nct6798 import DEFAULT_CONFIG, PcNct6798, config_path, state_path
 from k3power.core import Failed, Refused
 
 
@@ -43,6 +43,8 @@ class ManualControls(SandboxTest):
         self.assertEqual(self.backend().set_manual(4, 100), 255)
 
     def test_pump_and_unmanaged_headers_are_refused_without_writes(self):
+        # "aux": [] takes headers 1/3/5/6 out of reach again (the behaviour before 2026-12-08)
+        core.save_json(config_path(), {**DEFAULT_CONFIG, "aux": []})
         b = self.backend()
         for call in (lambda: b.set_manual(7, 100), lambda: b.set_manual(3, 100),
                      lambda: b.set_mode(7, 1), lambda: b.set_mode(3, 1),
@@ -111,6 +113,43 @@ class ManualControls(SandboxTest):
         with self.assertRaises(profiles.InvariantError):
             self.backend().set_curve(4, bad)
         self.assertEqual(self.io.writes, [])
+
+    def test_aux_header_without_tach_switches_off_when_cool(self):
+        self.source_temp(40)
+        b = self.backend()
+        self.assertEqual(self.sys.get("fan3_input"), 0)  # no rpm reading: still controllable
+        self.assertEqual(b.set_manual(3, 0), 0)
+        self.assertEqual(self.io.names(), ["pwm3_enable", "pwm3"])
+        self.assertEqual((self.sys.get("pwm3_enable"), self.sys.get("pwm3")), (1, 0))
+        self.assertEqual(b.manual_headers(), [3])
+        self.assertFalse(state_path().exists())  # no curve, snapshot or managed flag for aux headers
+
+    def test_aux_off_is_clamped_when_warm_and_full_when_hot(self):
+        b = self.backend()
+        self.source_temp(70)
+        self.assertEqual(b.set_manual(3, 0), profiles.ROLE_FLOORS["aux"])
+        self.source_temp(85)
+        self.assertEqual(b.set_manual(3, 0), 255)
+
+    def test_aux_header_takes_only_enable_and_duty(self):
+        b = self.backend()
+        for call in (lambda: b.set_mode(3, 1), lambda: b.set_curve(3, [(20, 100)] * 5),
+                     lambda: b.target(60, 70, headers=[3]), lambda: b._write(3, "temp_sel", 8),
+                     lambda: b._write(3, "auto_point1_pwm", 100), lambda: b._write(3, "step_up_time", 400)):
+            with self.assertRaises(Refused):
+                call()
+        self.assertEqual(self.io.writes, [])
+
+    def test_aux_header_follows_guard_and_release(self):
+        self.source_temp(40)
+        b = self.backend()
+        b.set_manual(3, 0)
+        self.source_temp(85)
+        self.assertEqual(b.guard(), [3])
+        self.assertEqual(self.sys.get("pwm3"), 255)
+        b.release_all()
+        self.assertEqual((self.sys.get("pwm3_enable"), self.sys.get("pwm3")), (5, 255))
+        self.assertEqual(b.manual_headers(), [])
 
     def test_cli_release(self):
         self.source_temp(40)

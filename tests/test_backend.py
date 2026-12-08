@@ -41,8 +41,9 @@ class StatusAndDryRun(SandboxTest):
         self.assertEqual(set(st), {"host", "backend", "chip", "managed", "profile", "fans", "temps", "cpu", "unlock"})
         self.assertEqual(st["backend"], "pc_nct6798")
         self.assertEqual(len(st["fans"]), 7)
-        self.assertEqual(set(st["fans"][0]), {"n", "role", "rpm", "tach", "pwm", "enable", "mode", "temp_sel",
-                                              "source_label", "points"})
+        self.assertEqual(set(st["fans"][0]), {"n", "role", "aux", "rpm", "tach", "pwm", "enable", "mode",
+                                              "temp_sel", "source_label", "points"})
+        self.assertEqual([f["aux"] for f in st["fans"]], [True, False, True, False, True, True, False])
         self.assertEqual([f["tach"] for f in st["fans"]], [False, True, False, True, False, False, True])
         fan7 = st["fans"][6]
         self.assertEqual((fan7["role"], fan7["rpm"], fan7["enable"]), ("pump", 4470, 5))

@@ -49,7 +49,8 @@ tests/test_*.py
 
 ## Roles, defaults and config
 Config file `~/.config/k3power/pc.json` (created by `k3power init`, never overwritten without `--force`):
-`{"chip":"nct6798","roles":{"2":"case","4":"cpu","7":"pump"},"ignore":[1,3,5,6],"source":"PECI Agent 0","source_fallback":"CPUTIN"}`
+`{"chip":"nct6798","roles":{"2":"case","4":"cpu","7":"pump"},"ignore":[1,3,5,6],"aux":[1,3,5,6],"source":"PECI Agent 0","source_fallback":"CPUTIN"}`
+- `aux` (2026-12-08, Keno: the TUI must switch fans on and off, also a fan without an rpm reading; default = the `ignore` list when the key is absent) = headers with no k3power curve. The TUI and `set_manual` may write only `pwmN_enable` (1 or 5) and `pwmN` there: manual duty and on/off, with the same floors (51, 0 only below 55 C source), full speed at or above 80 C or with no trusted sensor, the 1 s guard and release to auto on exit. Curves, `temp_sel`, mode, step times, profiles, snapshot and `target` never touch them. `"aux": []` takes them out of reach again.
 - `source` = label of the temp input that all managed headers follow. Resolve label -> index N by reading `tempN_label`, then write N to `pwmM_temp_sel`. Plausibility gate at apply time: the source reading must be 15..110 C, else try `source_fallback`, else refuse (exit 2).
 - Role floors (pwm 0-255): pump >= 140 at any temp; cpu >= 64; case >= 51.
 
@@ -96,6 +97,6 @@ Profile `stock` = restore the snapshot (all registers it saved).
 G1 `cd ~/k3power && python3 -m unittest discover -s tests -v` -> `OK`, >= 30 tests, 0 skipped.
 G2 `python3 -m k3power status --json` on the real machine parses as JSON, has 7 fans, backend `pc_nct6798`, and does not write anything.
 G3 `python3 -m k3power apply quiet --dry-run` on the real machine exits 0, prints a per-header diff, and changes no `pwm*` file (compare `cat /sys/class/hwmon/hwmon1/pwm*` before and after).
-G4 tests exist and pass for every invariant I1..I8, including: injected write failure on the 3rd write restores the snapshot (I6); readback mismatch restores (I6); second apply writes nothing (I7); write-order recorder (I8); headers 1/3/5/6 are never written (hard stop).
+G4 tests exist and pass for every invariant I1..I8, including: injected write failure on the 3rd write restores the snapshot (I6); readback mismatch restores (I6); second apply writes nothing (I7); write-order recorder (I8); headers 1/3/5/6 are never written by apply, restore, target or curve edits (hard stop); since 2026-12-08 they take only manual enable and duty as `aux` headers.
 G5 Negative gates: a test asserts `validate()` rejects (a) pump pwm 0 at 30 C, (b) a curve whose last point is 200, (c) source reading 127 C.
 Real-hardware writes are NOT part of task A. The orchestrator does the live apply.

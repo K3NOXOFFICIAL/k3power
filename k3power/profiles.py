@@ -2,7 +2,8 @@
 
 from .core import Refused
 
-ROLE_FLOORS = {"pump": 140, "cpu": 64, "case": 51}
+ROLE_FLOORS = {"pump": 140, "cpu": 64, "case": 51, "aux": 51}  # aux: no-curve header, case-like off rule
+CASE_LIKE = ("case", "aux")  # roles that may be switched off when the CPU source is cool
 STRICT_FLOOR = max(ROLE_FLOORS.values())  # unknown roles get the strictest floor
 SOURCE_RANGE_C = (15, 110)
 PUMP_TEMPS = (35, 55, 70, 85, 92)
