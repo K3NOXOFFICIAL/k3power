@@ -1,6 +1,11 @@
 """nct6798 SmartFan IV backend. Programs the hardware curves. Manual fan control (pwmN_enable 1, base
 pwm, pwmN_mode) exists since 2026-12-04, with Keno's explicit yes, for managed headers only."""
 
+import copy
+import os
+import re
+from pathlib import Path
+
 from .. import core, cpu, hwmon, profiles
 from ..core import Failed, Refused
 
@@ -12,8 +17,26 @@ WRITABLE = {"temp_sel", "step_up_time", "step_down_time", "enable", "mode", ""} 
 ALLOWED_VALUES = {"enable": {1, 5}, "mode": {0, 1}}  # 1 manual, 5 SmartFan IV; 0 DC (3-pin), 1 PWM (4-pin)
 MANUAL_HOT_C = 80  # manual headers go to full speed at or above this source temp
 CASE_OFF_MAX_C = 55  # the case fan may be switched off only below this
+TARGET_QUIET_C = (40, 75)  # quiet_below_c bounds for `k3power target`
+TARGET_GAP_C = 5  # full_at_c is at least this far above quiet_below_c
+TARGET_FULL_MAX_C = 79  # the last point is 255 at MANUAL_HOT_C, so the ramp ends below it
+RAMP_TOP_PWM = 255
+UNLOCK_KNOBS = {  # root-only knobs: k3power only reads them, root-script prints the group rule
+    "pl1_uw": "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw",
+    "pl2_uw": "sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw",
+    "epp": "sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference",
+    "no_turbo": "sys/devices/system/cpu/intel_pstate/no_turbo",
+}
+# "aux" headers (default: the ignored ones) have no curve of ours and may have no tach. They take only
+# manual duty and on/off through the same floors and thermal guard; curves, modes, profiles and
+# snapshots never touch them. Set "aux": [] in pc.json to take them out of reach again.
+AUX_ROLE = "aux"
+AUX_WRITABLE = {"enable", ""}
+ROLE_CHOICES = ("case", "cpu", "pump", AUX_ROLE)  # what the TUI cycles a header through
+GROUP_NAME = re.compile(r"[A-Za-z0-9_-]{1,16}")
 DEFAULT_CONFIG = {"chip": CHIP, "roles": {"2": "case", "4": "cpu", "7": "pump"},
-                  "ignore": [1, 3, 5, 6], "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
+                  "ignore": [1, 3, 5, 6], "aux": [1, 3, 5, 6],
+                  "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
 STEP_ATTRS = ("step_up_time", "step_down_time")
 # Live evidence 2026-12-03: the chip rounds step times up to a 400 ms grid, one step minimum.
 # A write of 1000 reads back 1200 and a write of 0 reads back 400, while the BIOS stock value reads 0.
@@ -41,6 +64,11 @@ def snapshot_path():
 
 def state_path():
     return core.state_dir() / "state.json"
+
+
+def aux_taken_path():
+    """Aux headers k3power itself put in manual mode. Release touches only these."""
+    return core.state_dir() / "aux-manual.json"
 
 
 def curve_at(points, temp_c):
@@ -97,6 +125,25 @@ def _old_value(cur, attr):
     return cur[attr]
 
 
+def target_points(quiet_below_c, full_at_c, quiet_pwm):
+    """Five-point curve: hold quiet_pwm up to quiet_below_c, ramp linearly to 255 at full_at_c, 255 after.
+    Floors and hot-temperature rules are checked by profiles.validate, not here."""
+    lo, hi = TARGET_QUIET_C
+    if not lo <= quiet_below_c <= hi:
+        raise Refused(f"quiet_below_c must be {lo}..{hi} C, got {quiet_below_c}")
+    if not quiet_below_c + TARGET_GAP_C <= full_at_c <= TARGET_FULL_MAX_C:
+        raise Refused(f"full_at_c must be {quiet_below_c + TARGET_GAP_C}..{TARGET_FULL_MAX_C} C, got {full_at_c}")
+    if not 0 <= quiet_pwm <= RAMP_TOP_PWM:
+        raise Refused(f"quiet_pwm must be 0..{RAMP_TOP_PWM}, got {quiet_pwm}")
+    return [
+        (quiet_below_c - 10, quiet_pwm),
+        (quiet_below_c, quiet_pwm),
+        ((quiet_below_c + full_at_c) // 2, (quiet_pwm + RAMP_TOP_PWM) // 2),
+        (full_at_c, RAMP_TOP_PWM),
+        (MANUAL_HOT_C, RAMP_TOP_PWM),
+    ]
+
+
 @core.register
 class PcNct6798(core.Backend):
     name = "pc_nct6798"
@@ -113,11 +160,37 @@ class PcNct6798(core.Backend):
             raise Refused(f"no {CHIP} hwmon under {root}")
         self.gpu_reader = gpu_reader or (core.read_gpus if str(root) == "/" else list)
         self.out = out
-        self.config = core.load_json(config_path()) or DEFAULT_CONFIG
+        self.config = copy.deepcopy(core.load_json(config_path()) or DEFAULT_CONFIG)
+        self._parse_config()
+        self._restoring = set()
+
+    def _parse_config(self):
+        """Derive roles, aux headers, groups and profile assignments from self.config."""
         self.ignore = {int(n) for n in self.config.get("ignore", [])}
         self.roles = {int(n): r for n, r in self.config.get("roles", {}).items()
                       if int(n) not in self.ignore}
-        self._restoring = set()
+        aux = self.config.get("aux")
+        if aux is None:  # absent or null: the ignored headers
+            aux = self.config.get("ignore") or []
+        self.aux = {int(n) for n in aux if int(n) in HEADERS} - set(self.roles)
+        self.groups, seen = {}, set()
+        raw = self.config.get("groups")
+        raw = raw if isinstance(raw, dict) else {}
+        for name in sorted(raw, key=str):  # a header sits in one group: the first name keeps it
+            try:
+                members = sorted({int(n) for n in raw[name] if int(n) in HEADERS} - seen)
+            except (TypeError, ValueError):
+                continue  # a hand-edited entry of the wrong type is skipped, not fatal
+            seen.update(members)
+            if members:
+                self.groups[str(name)] = members
+        profs = self.config.get("profiles")
+        self.assign = {str(k): v for k, v in profs.items()} if isinstance(profs, dict) else {}
+
+    def _reload(self):
+        """Re-read pc.json before a config change, so a save never undoes an edit made elsewhere."""
+        self.config = copy.deepcopy(core.load_json(config_path()) or DEFAULT_CONFIG)
+        self._parse_config()
 
     def _p(self, n, attr=""):
         return self.chip / (f"pwm{n}_{attr}" if attr else f"pwm{n}")
@@ -140,8 +213,10 @@ class PcNct6798(core.Backend):
             raise Refused(f"hard stop: pwm{n}_{attr} is never written by k3power")
         if attr in ALLOWED_VALUES and value not in ALLOWED_VALUES[attr]:
             raise Refused(f"hard stop: pwm{n}_{attr} only takes {sorted(ALLOWED_VALUES[attr])}, not {value}")
-        if n in self.ignore or n not in (set(self.roles) | self._restoring):
+        if n not in (set(self.roles) | self.aux | self._restoring):
             raise Refused(f"hard stop: header {n} is not managed")
+        if n in self.aux and attr not in AUX_WRITABLE:
+            raise Refused(f"hard stop: pwm{n}_{attr} is never written on a header without a k3power curve")
         if attr == "" and self._try_int(self._p(n, "enable")) != 1:
             raise Refused(f"hard stop: pwm{n} is only written in manual mode")
         path = self._p(n, attr)
@@ -172,13 +247,27 @@ class PcNct6798(core.Backend):
             return label, n, temp_c
         raise profiles.InvariantError("I4", "no plausible temp source: " + "; ".join(tried))
 
-    def _targets(self, profile):
-        if profile not in profiles.PROFILES:
+    def profile_for(self, n, default=None):
+        """Profile of one header: its own assignment, else its group's, else the default."""
+        group = self.group_of(n)
+        return self.assign.get(str(n)) or (group and self.assign.get("@" + group)) or default
+
+    def _targets(self, profile, headers=None):
+        """Curves per header. `profile` is the default; assigned profiles win. With profile None a header
+        without an assignment is left alone. `headers` limits the plan to those headers."""
+        if profile is not None and profile not in profiles.PROFILES:
             raise Refused(f"unknown profile {profile!r}")
         _, sel, _ = self._source()
         targets = {}
         for n, role in sorted(self.roles.items()):
-            pts = profiles.curve(profile, role)
+            if headers is not None and n not in headers:
+                continue
+            prof = self.profile_for(n, profile)
+            if prof is None:
+                continue
+            if prof not in profiles.PROFILES:
+                raise Refused(f"header {n}: unknown profile {prof!r}")
+            pts = profiles.curve(prof, role)
             profiles.validate(role, pts)
             targets[n] = {"temp_sel": sel, "points": [[t * 1000, p] for t, p in pts]}
         return targets
@@ -258,17 +347,27 @@ class PcNct6798(core.Backend):
 
     # -- commands --
 
-    def apply(self, profile, dry_run=False):
-        plan = self._plan(self._targets(profile))
+    def apply(self, profile, dry_run=False, headers=None):
+        """Apply `profile` to every curve header, except those with an own or group profile.
+        With `headers`, only those headers are planned and the state keeps its profile name."""
+        if headers is not None:
+            busy = sorted(set(headers) & set(self.roles) & set(self.manual_headers()))  # aux headers have no curve
+            if busy:
+                raise Refused(f"fans {busy} are in manual mode: put them back on auto first")
+        label = profile or "assigned profiles"
+        plan = self._plan(self._targets(profile, headers))
         if dry_run:
             self._print_plan(plan)
-            self.out(f"dry-run {profile}: {len(plan)} writes planned, nothing written")
+            self.out(f"dry-run {label}: {len(plan)} writes planned, nothing written")
             return 0
         if not plan:
-            self.out(f"already applied: {profile}")
+            self.out(f"already applied: {label}")
             return 0
         snap = self._ensure_snapshot({p[0] for p in plan})
-        core.save_json(state_path(), {"managed": True, "profile": profile})
+        state_profile = profile or (core.load_json(state_path()) or {}).get("profile") or "custom"
+        if headers is not None:  # a partial apply does not rename the profile the other headers run
+            state_profile = (core.load_json(state_path()) or {}).get("profile") or profile or "custom"
+        core.save_json(state_path(), {"managed": True, "profile": state_profile})
         try:
             self._execute(plan)
         except Failed as e:
@@ -280,8 +379,35 @@ class PcNct6798(core.Backend):
                 return 1
             self.out("restored snapshot")
             return 1
-        self.out(f"OK: applied {profile} ({len(plan)} writes)")
+        self.out(f"OK: applied {label} ({len(plan)} writes)")
         return 0
+
+    def apply_assigned(self, headers=None):
+        """Apply the own and group profiles, with the profile in the state as the default for the rest."""
+        current = (core.load_json(state_path()) or {}).get("profile")
+        default = current if current in profiles.PROFILES else None
+        rc = self.apply(default, headers=headers)
+        if rc:
+            return rc
+        # A header left with no profile at all gets its stock curve back, so the chip matches the config.
+        bare = [n for n in (self.roles if headers is None else headers)
+                if n in self.roles and self.profile_for(n, default) is None]
+        if bare and self._managed():
+            self.release_curves(bare)
+        return 0
+
+    def release_curves(self, headers):
+        """Write the stock curve (from the snapshot) back to these headers only."""
+        snap = core.load_json(snapshot_path())
+        targets = {int(n): {k: h[k] for k in ("temp_sel", "step_up_time", "step_down_time", "points")}
+                   for n, h in (snap or {}).get("headers", {}).items() if int(n) in headers and int(n) in self.roles}
+        if not targets:
+            return
+        self._restoring = set(targets)
+        try:
+            self._execute(self._plan(targets))
+        finally:
+            self._restoring = set()
 
     def restore(self):
         snap = core.load_json(snapshot_path())
@@ -316,12 +442,30 @@ class PcNct6798(core.Backend):
     # -- manual controls (relaxes SPEC v0, Keno's yes 2026-12-04): managed headers only --
 
     def _role(self, n):
+        if n in self.aux:
+            return AUX_ROLE
         if n not in self.roles:
-            raise Refused(f"header {n} is not managed (name it under roles in {config_path()})")
+            raise Refused(f"header {n} is not managed (name it under roles or aux in {config_path()})")
         return self.roles[n]
 
+    def _curve_role(self, n):
+        """Role of a header that may get a curve: aux headers have none, the pump keeps its own."""
+        role = self._role(n)
+        if role == AUX_ROLE:
+            raise Refused(f"header {n} has no k3power curve (on/off and duty only)")
+        return role
+
+    def _aux_taken(self):
+        return {int(n) for n in (core.load_json(aux_taken_path()) or {}).get("headers", [])} & self.aux
+
+    def _aux_mark(self, n, taken):
+        marked = self._aux_taken()
+        marked.add(n) if taken else marked.discard(n)
+        core.save_json(aux_taken_path(), {"headers": sorted(marked)})
+
     def manual_headers(self):
-        return [n for n in sorted(self.roles) if self._try_int(self._p(n, "enable")) == 1]
+        mine = set(self.roles) | self._aux_taken()  # an aux header someone else left in manual is not ours
+        return [n for n in sorted(mine) if self._try_int(self._p(n, "enable")) == 1]
 
     def _hot(self):
         try:
@@ -343,12 +487,15 @@ class PcNct6798(core.Backend):
         pwm = max(0, min(255, int(pwm)))
         if self._hot():
             floor = 255
-        elif role == "case" and pwm == 0 and self._source()[2] < CASE_OFF_MAX_C:
+        elif role in profiles.CASE_LIKE and pwm == 0 and self._source()[2] < CASE_OFF_MAX_C:
             floor = 0
         else:
             floor = profiles.ROLE_FLOORS.get(role, profiles.STRICT_FLOOR)
         pwm = max(pwm, floor)
-        self._take_over(n)
+        if n in self.aux:  # aux headers have no curve or snapshot to take over
+            self._aux_mark(n, True)
+        else:
+            self._take_over(n)
         if self._try_int(self._p(n, "enable")) != 1:
             self._write(n, "enable", 1)
         self._write(n, "", pwm)
@@ -360,25 +507,194 @@ class PcNct6798(core.Backend):
         if self._try_int(self._p(n, "enable")) == 1:
             self._write(n, "", 255)
             self._write(n, "enable", 5)
+        if n in self.aux:
+            self._aux_mark(n, False)
 
     def release_all(self):
         for n in self.manual_headers():
             self.set_auto(n)
 
+    def _off_blocker(self, n):
+        """Why fan n cannot be switched off right now, or None."""
+        role = self._role(n)
+        if role == "pump":
+            return "the pump stays on its hardware curve"
+        if role not in profiles.CASE_LIKE:
+            return f"fan {n} ({role}) can never be fully off: its floor is {profiles.ROLE_FLOORS[role]}"
+        try:
+            temp = self._source()[2]
+        except profiles.InvariantError as e:
+            return f"off refused, no trusted temperature sensor ({e})"
+        if temp >= CASE_OFF_MAX_C:
+            return f"fan {n} can be off only below {CASE_OFF_MAX_C} C, the source reads {temp:g} C"
+        return None
+
+    def switch_off(self, n):
+        """Duty 0 or nothing. Unlike set_manual it never clamps: when off cannot be honoured it refuses
+        with no write, so a refused off leaves the fan on its curve. Returns 0."""
+        blocker = self._off_blocker(n)
+        if blocker:
+            raise Refused(blocker)
+        return self.set_manual(n, 0)
+
+    # -- roles, groups and profile assignments: config writes only, no hardware --
+
+    def role_of(self, n):
+        return AUX_ROLE if n in self.aux else self.roles.get(n)
+
+    def group_of(self, n):
+        return next((g for g, members in self.groups.items() if n in members), None)
+
+    def _save_config(self):
+        core.save_json(config_path(), self.config)
+        self._parse_config()
+
+    def set_role(self, n, role, allow_unpump=False):
+        """Fan or pump (or aux) mode of one header, saved to pc.json. Returns False when nothing changed.
+        Refused while curves are managed (restore first), while the fan is manual, and for the pump unless
+        allow_unpump: a loop pump driven like a fan can overheat the CPU."""
+        self._reload()
+        if n not in HEADERS:
+            raise Refused(f"no header {n}")
+        if role not in ROLE_CHOICES:
+            raise Refused(f"role must be one of {', '.join(ROLE_CHOICES)}, not {role!r}")
+        cur = self.role_of(n)
+        if role == cur:
+            return False
+        if n in self.manual_headers():
+            raise Refused(f"fan {n} is in manual mode: put it back on auto first")
+        if self._managed():
+            raise Refused("curves are managed by k3power: restore the snapshot before changing a header role")
+        if cur == "pump" and not allow_unpump:
+            raise Refused(f"header {n} is the loop pump: confirm before treating it as a fan")
+        roles = {str(k): v for k, v in self.roles.items()}
+        ignore, aux, assign = set(self.ignore), set(self.aux), dict(self.assign)
+        if role == AUX_ROLE:
+            roles.pop(str(n), None)
+            ignore.add(n)
+            aux.add(n)
+            assign.pop(str(n), None)  # aux headers have no curve to assign a profile to
+        else:
+            roles[str(n)] = role
+            ignore.discard(n)
+            aux.discard(n)
+        self.config.update(roles=roles, ignore=sorted(ignore), aux=sorted(aux), profiles=assign)
+        self._save_config()
+        return True
+
+    def set_group(self, n, name):
+        """Put header n in group `name` (created on first use), or take it out with None. One group per header."""
+        self._reload()
+        self._role(n)
+        if name is not None and not GROUP_NAME.fullmatch(name):
+            raise Refused(f"group names are 1..16 letters, digits, - or _, not {name!r}")
+        groups = {g: [h for h in members if h != n] for g, members in self.groups.items()}
+        if name:
+            groups.setdefault(name, []).append(n)
+        groups = {g: sorted(members) for g, members in groups.items() if members}
+        assign = {k: v for k, v in self.assign.items() if not k.startswith("@") or k[1:] in groups}
+        self.config.update(groups=groups, profiles=assign)
+        self._save_config()
+
+    def set_profile(self, target, profile):
+        """Own profile for a header (int) or a profile for a group (str); None clears it. Config only:
+        apply_assigned writes the curves."""
+        if profile is not None and profile not in profiles.PROFILES:
+            raise Refused(f"unknown profile {profile!r}")
+        self._reload()
+        if isinstance(target, int):
+            if target not in self.roles:
+                raise Refused(f"header {target} has no curve role, so no profile")
+            key = str(target)
+        else:
+            if target not in self.groups:
+                raise Refused(f"no group {target!r}")
+            key = "@" + target
+        assign = {k: v for k, v in self.assign.items() if k != key}
+        if profile is not None:
+            assign[key] = profile
+        self.config["profiles"] = assign
+        self._save_config()
+
+    def group_members(self, name):
+        if name not in self.groups:
+            raise Refused(f"no group {name!r}")
+        return [n for n in self.groups[name] if self._role(n) != "pump"]  # the pump is never driven by hand
+
+    def group_manual(self, name, pwm):
+        """set_manual on every member (floors and the hot override apply to each). Returns {header: duty}."""
+        return {n: self.set_manual(n, pwm) for n in self.group_members(name)}
+
+    def group_off(self, name):
+        """Off for the whole group or nothing: every member is checked before any write."""
+        members = self.group_members(name)
+        blocked = [b for b in (self._off_blocker(n) for n in members) if b]
+        if blocked:
+            raise Refused(f"group {name} cannot be off: " + "; ".join(blocked))
+        return {n: self.set_manual(n, 0) for n in members}
+
+    def group_auto(self, name):
+        for n in self.group_members(name):
+            self.set_auto(n)
+
+    def group_step(self, name, delta):
+        """Move the duty of every member already in manual mode by `delta`; fans on auto are left alone."""
+        manual = set(self.manual_headers())
+        return {n: self.set_manual(n, (self._try_int(self._p(n)) or 0) + delta)
+                for n in self.group_members(name) if n in manual}
+
+    def assign_profile(self, target, profile):
+        """Set the profile of a header (int) or group (str), None clears it, and write the curves now.
+        Nothing is saved when a member is in manual mode or the write fails: the old assignment is restored."""
+        self._reload()
+        members = [target] if isinstance(target, int) else list(self.groups.get(target, []))
+        busy = sorted(set(members) & set(self.roles) & set(self.manual_headers()))
+        if busy:
+            raise Refused(f"fans {busy} are in manual mode: put them back on auto first")
+        before = dict(self.assign)
+        self.set_profile(target, profile)
+        try:
+            rc = self.apply_assigned(members)
+        except (Refused, Failed, OSError, ValueError):
+            rc = 1
+            raise
+        finally:
+            if rc:
+                self.config["profiles"] = before
+                self._save_config()
+        if rc:
+            raise Failed("profile not applied")
+        return rc
+
     def guard(self):
-        """Thermal override: manual headers go to full speed when hot. Returns the headers it forced."""
+        """Thermal override for manual headers. At or above MANUAL_HOT_C they go to full speed; at or above
+        CASE_OFF_MAX_C a fan that is off is lifted to its role floor. Returns the headers it changed."""
         manual = self.manual_headers()
-        if not manual or not self._hot():
+        if not manual:
             return []
-        forced = [n for n in manual if self._try_int(self._p(n)) != 255]
-        for n in forced:
-            self._write(n, "", 255)
+        try:
+            temp = self._source()[2]
+        except profiles.InvariantError:
+            temp = None  # no trustworthy sensor: assume hot
+        forced = []
+        for n in manual:
+            cur = self._try_int(self._p(n))
+            if temp is None or temp >= MANUAL_HOT_C:
+                want = 255 if cur != 255 else None
+            elif temp >= CASE_OFF_MAX_C:
+                floor = profiles.ROLE_FLOORS.get(self._role(n), profiles.STRICT_FLOOR)
+                want = floor if cur is not None and cur < floor else None
+            else:
+                want = None
+            if want is not None:
+                self._write(n, "", want)
+                forced.append(n)
         return forced
 
     def set_mode(self, n, mode):
         """0 = DC (3-pin), 1 = PWM (4-pin). The chip may refuse (EINVAL seen on headers 1/3/5/6)."""
-        if self._role(n) == "pump":
-            raise Refused("the pump header mode stays as it is")
+        if self._role(n) in ("pump", AUX_ROLE):
+            raise Refused(f"the header {n} mode stays as it is")
         try:
             self._write(n, "mode", mode)
         except (OSError, ValueError) as e:
@@ -386,7 +702,7 @@ class PcNct6798(core.Backend):
 
     def set_curve(self, n, points_c):
         """Write a 5-point curve [(celsius, pwm)] through the profile validator and the ordered writer."""
-        role = self._role(n)
+        role = self._curve_role(n)
         pts = [(int(t), int(p)) for t, p in points_c]
         profiles.validate(role, pts)
         cur = self.read_header(n)
@@ -396,6 +712,52 @@ class PcNct6798(core.Backend):
         self._ensure_snapshot({n})
         core.save_json(state_path(), {"managed": True, "profile": "custom"})
         self._execute(plan)
+
+    def target(self, quiet_below_c, full_at_c, headers=None, quiet_pwm=None, dry_run=False):
+        """Curve shaping for managed headers. Writes only through set_curve, so its validator and write order apply.
+        quiet_pwm defaults to each header's current lowest point."""
+        plans = {}
+        for n in headers or self._targetable():
+            role = self._curve_role(n)
+            if role == "pump":
+                raise Refused("the pump keeps its hardware curve")
+            if self._try_int(self._p(n, "enable")) == 1:
+                raise Refused(f"header {n} is in manual mode: run k3power release first")
+            qp = quiet_pwm if quiet_pwm is not None else self.read_header(n)["points"][0][1]
+            pts = target_points(quiet_below_c, full_at_c, qp)
+            try:
+                profiles.validate(role, pts)
+            except profiles.InvariantError as e:
+                raise Refused(f"header {n} ({role}): {e}") from e
+            plans[n] = pts
+        for n, pts in plans.items():
+            self.out(f"header {n} ({self.roles[n]}): " + " ".join(f"{t}C:{p}" for t, p in pts))
+        if dry_run:
+            self.out("dry run: nothing written")
+            return 0
+        for n, pts in plans.items():
+            self.set_curve(n, pts)
+        self.out("OK: target applied")
+        return 0
+
+    def _targetable(self):
+        return [n for n in sorted(self.roles) if self.roles[n] != "pump"]
+
+    def unlock_status(self):
+        """Read-only: which root-only knobs exist, their value, and whether this process can write them now."""
+        out = {}
+        for name, rel in UNLOCK_KNOBS.items():
+            path = Path(self.root) / rel
+            if not path.exists():
+                out[name] = {"path": str(path), "present": False}
+                continue
+            try:
+                value = self.io.read(str(path))
+            except OSError:
+                value = None
+            out[name] = {"path": str(path), "present": True, "value": value,
+                         "writable": os.access(path, os.W_OK)}
+        return out
 
     def status(self):
         labels = hwmon.temp_labels(self.io, self.chip)
@@ -408,9 +770,11 @@ class PcNct6798(core.Backend):
             rpm = self._try_int(self.chip / f"fan{n}_input")
             fans.append({
                 "n": n, "role": self.roles.get(n, "ignored" if n in self.ignore else None),
+                "aux": n in self.aux,  # on/off and duty only; no curve, mode or profile
+                "group": self.group_of(n), "assigned": self.assign.get(str(n)),
                 "rpm": rpm,
                 # 3-pin fans report no rpm, so rpm 0 on an ignored header is not proof it is empty.
-                "tach": not (rpm == 0 and n in self.ignore),
+                "tach": not (rpm == 0 and (n in self.ignore or n in self.aux)),
                 "pwm": self._try_int(self._p(n)), "enable": h["enable"], "mode": h["mode"],
                 "temp_sel": h["temp_sel"], "source_label": by_index.get(h["temp_sel"]),
                 "points": [[t / 1000, p] for t, p in h["points"]],
@@ -421,9 +785,12 @@ class PcNct6798(core.Backend):
             "host": core.hostname(), "backend": self.name, "chip": str(self.chip),
             "managed": bool(state.get("managed")), "profile": state.get("profile"),
             "fans": fans,
+            "groups": {g: {"headers": members, "profile": self.assign.get("@" + g)}
+                       for g, members in self.groups.items()},
             "temps": {"source": {"label": src, "index": src_n, "c": temps.get(src_n)},
                       "coretemp_package_c": self._coretemp(), "gpus": self.gpu_reader()},
             "cpu": cpu.read_cpu(self.root),
+            "unlock": self.unlock_status(),
         }
 
     def _coretemp(self):

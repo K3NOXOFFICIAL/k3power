@@ -82,6 +82,10 @@ class Backend(ABC):
     @abstractmethod
     def status(self): ...
 
+    def unlock_status(self):
+        """Root-only knobs a group rule can unlock. Read-only. Backends without such knobs report nothing."""
+        return {}
+
     @abstractmethod
     def apply(self, profile, dry_run=False): ...
 
