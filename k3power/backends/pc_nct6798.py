@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 
-from .. import core, cpu, hwmon, profiles
+from .. import core, cpu, hwmon, latency, profiles
 from ..core import Failed, Refused
 
 CHIP = "nct6798"
@@ -167,9 +167,13 @@ class PcNct6798(core.Backend):
         self.config = copy.deepcopy(core.load_json(config_path()) or DEFAULT_CONFIG)
         self._parse_config()
         self._restoring = set()
+        self._latches = {}
 
     def _parse_config(self):
         """Derive roles, aux headers, groups and profile assignments from self.config."""
+        spin = self.config.get("spin") if isinstance(self.config.get("spin"), dict) else {}
+        self.spin_up_s = self._spin_seconds(spin, "up_s")
+        self.spin_down_s = self._spin_seconds(spin, "down_s")
         self.ignore = {int(n) for n in self.config.get("ignore", [])}
         self.roles = {int(n): r for n, r in self.config.get("roles", {}).items()
                       if int(n) not in self.ignore}
@@ -689,6 +693,44 @@ class PcNct6798(core.Backend):
         if rc:
             raise Failed("profile not applied")
         return rc
+
+    def set_latency(self, up_s, down_s):
+        """Spin latency for the follower: seconds a rise or a fall must hold before duty moves. 0 = at once."""
+        spin = {"up_s": latency.check_seconds(up_s, "up_s"), "down_s": latency.check_seconds(down_s, "down_s")}
+        self._reload()
+        self.config["spin"] = spin
+        self._save_config()
+        self._latches = {}
+
+    def follow(self, now):
+        """Manual case and cpu headers track their hardware curve at the source temperature, through the
+        spin latency. Hot or no trusted sensor: nothing here, guard() forces full speed. Returns the headers it moved."""
+        if self._hot():
+            self._latches = {}
+            return []
+        temp = self._source()[2]
+        moved = []
+        for n in self.manual_headers():
+            if self._role(n) not in ("case", "cpu"):
+                continue
+            cur = self._try_int(self._p(n))
+            points = self.read_header(n)["points"]
+            if cur is None or any(t is None or p is None for t, p in points):
+                continue
+            target = round(curve_at([(t, p) for t, p in points], temp))
+            latch = self._latches.setdefault(n, latency.Latch(self.spin_up_s, self.spin_down_s))
+            applied = latch.step(cur, target, now)
+            if applied != cur and self.set_manual(n, applied) != cur:
+                moved.append(n)
+        return moved
+
+    @staticmethod
+    def _spin_seconds(spin, key):
+        """A hand-edited pc.json value that is not 0..MAX_LATENCY_S counts as 0 (no latency), not a crash."""
+        try:
+            return latency.check_seconds(spin.get(key, 0.0), key)
+        except ValueError:
+            return 0.0
 
     def guard(self):
         """Thermal override for manual headers. At or above MANUAL_HOT_C they go to full speed; at or above

@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import time
 
 from . import core, profiles
 from .backends import pc_nct6798
@@ -49,6 +50,11 @@ def build_parser():
     tg.add_argument("--header", type=int, action="append", dest="headers", help="managed header (repeatable)")
     tg.add_argument("--quiet-pwm", type=int, help="pwm held while quiet (default: header's lowest current point)")
     tg.add_argument("--dry-run", action="store_true")
+    lt = sub.add_parser("latency", help="seconds a manual fan's rise or fall must hold before it moves")
+    lt.add_argument("--up", type=float, help="seconds a rise must hold (0..120)")
+    lt.add_argument("--down", type=float, help="seconds a fall must hold (0..120)")
+    fw = sub.add_parser("follow", help="foreground: manual case/cpu fans track their curve through the latency")
+    fw.add_argument("--interval", type=float, default=1.0, help="seconds between checks (default 1)")
     return p
 
 
@@ -85,6 +91,40 @@ def _init(force):
         raise core.Refused(f"{path} exists; use --force to overwrite")
     core.save_json(path, pc_nct6798.DEFAULT_CONFIG)
     print(f"OK: wrote {path}")
+    return 0
+
+
+def _latency(backend, args):
+    if not hasattr(backend, "set_latency"):
+        raise core.Refused("latency is not supported on this backend")
+    if args.up is None and args.down is None:
+        print(f"spin latency: up {backend.spin_up_s:g} s, down {backend.spin_down_s:g} s")
+        return 0
+    up = backend.spin_up_s if args.up is None else args.up
+    down = backend.spin_down_s if args.down is None else args.down
+    try:
+        backend.set_latency(up, down)
+    except ValueError as e:
+        raise core.Refused(str(e)) from None
+    print(f"OK: spin latency up {up:g} s, down {down:g} s")
+    return 0
+
+
+def _follow(backend, interval):
+    """Foreground loop: the thermal guard, then the curve follower, once per interval. Manual fans
+    go back to their hardware curve on Ctrl+C, SIGTERM or SIGHUP (tui.release_on_exit)."""
+    from . import tui
+    if not hasattr(backend, "follow"):
+        raise core.Refused("follow is not supported on this backend")
+    print(f"following curves with spin latency up {backend.spin_up_s:g} s, down {backend.spin_down_s:g} s; Ctrl+C to stop")
+    with tui.release_on_exit(backend):
+        try:
+            while True:
+                backend.guard()
+                backend.follow(time.monotonic())
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            pass
     return 0
 
 
@@ -125,6 +165,10 @@ def main(argv=None, io=None, gpu_reader=None):
                 raise core.Refused("target is not supported on this backend")
             return backend.target(args.quiet_below_c, args.full_at_c, headers=args.headers,
                                   quiet_pwm=args.quiet_pwm, dry_run=args.dry_run)
+        if args.cmd == "latency":
+            return _latency(backend, args)
+        if args.cmd == "follow":
+            return _follow(backend, args.interval)
         if args.cmd == "status":
             st = backend.status()
             print(json.dumps(st, indent=2) if args.json or st.get("backend") != "pc_nct6798" else _status_text(st))
