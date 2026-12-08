@@ -12,7 +12,7 @@ import threading
 import time
 
 from . import core, hwmon, profiles
-from .backends.pc_nct6798 import ROLE_CHOICES, TARGET_FULL_MAX_C, TARGET_GAP_C, TARGET_QUIET_C
+from .backends.pc_nct6798 import MANUAL_ENABLES, ROLE_CHOICES, TARGET_FULL_MAX_C, TARGET_GAP_C, TARGET_QUIET_C
 
 BOGUS_C = 120  # unconnected AUXTIN inputs read 127 C
 BAR_FULL, BAR_EMPTY = "█", "░"
@@ -109,7 +109,7 @@ class Ui:
         f = next((x for x in self.st.get("fans", []) if x["n"] == n), None)
         if f is None:
             return
-        manual = f["enable"] == 1
+        manual = f["enable"] in MANUAL_ENABLES
         k = {10: ord("m"), 13: ord("m"), curses.KEY_ENTER: ord("m"),
              curses.KEY_LEFT: ord("-"), curses.KEY_RIGHT: ord("+"), ord("="): ord("+"), ord("_"): ord("-")}.get(k, k)
         if k == ord("m"):
@@ -308,7 +308,7 @@ class Ui:
     def _group_key(self, k, name):
         """Keys on a group row act on every member except the pump."""
         members = [f for f in self.st.get("fans", []) if f.get("group") == name and f["role"] != "pump"]
-        manual = [f for f in members if f["enable"] == 1]
+        manual = [f for f in members if f["enable"] in MANUAL_ENABLES]
         k = {10: ord("m"), 13: ord("m"), curses.KEY_ENTER: ord("m"), curses.KEY_LEFT: ord("-"),
              curses.KEY_RIGHT: ord("+"), ord("="): ord("+"), ord("_"): ord("-")}.get(k, k)
         if k == ord("o"):
@@ -389,6 +389,8 @@ def fan_name(f):
 
 
 def _fan_state(f):
+    if f["enable"] == 0:
+        return "FULL"  # out of control, full speed: m or quitting hands it back
     if f["enable"] == 1:
         if f["pwm"] == 0:
             return "OFF" if f["tach"] else "OFF?"  # no rpm signal: a stop cannot be confirmed

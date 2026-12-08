@@ -152,6 +152,22 @@ class SimpleView(SandboxTest):
         self.assertFalse(ui.show_help)
         self.assertFalse(ui.key(ord("q")))
 
+    # -- enable 0 (live 2026-12-08: header 1 read enable 0 after a manual write at duty 255) --
+
+    def test_a_header_the_chip_reports_as_enable_0_is_still_released(self):
+        b = self.backend()
+        self.ui()  # cool source
+        b.set_manual(1, 255)
+        self.sys.set("pwm1_enable", 0)  # the chip/driver now reports "full speed, no control"
+        self.assertEqual(b.manual_headers(), [1])
+        ui = self.ui()
+        self.assertIn("FULL", next(s for s in self.lines(ui) if "#1 " in s))
+        self.select(ui, "fan", 1)
+        ui.key(ord("m"))  # m on a manual fan hands it back
+        self.assertEqual(ui.pending, ("auto", 1))
+        self.backend().release_all()
+        self.assertEqual(self.sys.get("pwm1_enable"), 5)
+
     # -- identify --
 
     def test_identify_runs_a_fan_at_full_speed_then_hands_it_back(self):

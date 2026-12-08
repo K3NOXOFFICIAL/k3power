@@ -15,6 +15,9 @@ POINTS = range(1, 6)
 WRITABLE = {"temp_sel", "step_up_time", "step_down_time", "enable", "mode", ""} | {
     f"auto_point{m}_{k}" for m in POINTS for k in ("temp", "pwm")}
 ALLOWED_VALUES = {"enable": {1, 5}, "mode": {0, 1}}  # 1 manual, 5 SmartFan IV; 0 DC (3-pin), 1 PWM (4-pin)
+# enable values that mean "taken out of the hardware curve": 1 = manual duty, 0 = full speed, no
+# control (live 2026-12-08: header 1 read 0 after a manual write at duty 255).
+MANUAL_ENABLES = (0, 1)
 MANUAL_HOT_C = 80  # manual headers go to full speed at or above this source temp
 CASE_OFF_MAX_C = 55  # the case fan may be switched off only below this
 TARGET_QUIET_C = (40, 75)  # quiet_below_c bounds for `k3power target`
@@ -470,7 +473,7 @@ class PcNct6798(core.Backend):
 
     def manual_headers(self):
         mine = set(self.roles) | self._aux_taken()  # an aux header someone else left in manual is not ours
-        return [n for n in sorted(mine) if self._try_int(self._p(n, "enable")) == 1]
+        return [n for n in sorted(mine) if self._try_int(self._p(n, "enable")) in MANUAL_ENABLES]
 
     def _hot(self):
         try:
@@ -509,8 +512,10 @@ class PcNct6798(core.Backend):
     def set_auto(self, n):
         """Back to the hardware curve. Full speed first: auto holds the last output."""
         self._role(n)
-        if self._try_int(self._p(n, "enable")) == 1:
-            self._write(n, "", 255)
+        enable = self._try_int(self._p(n, "enable"))
+        if enable in MANUAL_ENABLES:
+            if enable == 1:  # enable 0 already runs at full speed, and pwm is only written in manual mode
+                self._write(n, "", 255)
             self._write(n, "enable", 5)
         if n in self.aux:
             self._aux_mark(n, False)
@@ -740,7 +745,7 @@ class PcNct6798(core.Backend):
             role = self._curve_role(n)
             if role == "pump":
                 raise Refused("the pump keeps its hardware curve")
-            if self._try_int(self._p(n, "enable")) == 1:
+            if self._try_int(self._p(n, "enable")) in MANUAL_ENABLES:
                 raise Refused(f"header {n} is in manual mode: run k3power release first")
             qp = quiet_pwm if quiet_pwm is not None else self.read_header(n)["points"][0][1]
             pts = target_points(quiet_below_c, full_at_c, qp)
