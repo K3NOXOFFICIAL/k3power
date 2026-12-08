@@ -62,6 +62,11 @@ def state_path():
     return core.state_dir() / "state.json"
 
 
+def aux_taken_path():
+    """Aux headers k3power itself put in manual mode. Release touches only these."""
+    return core.state_dir() / "aux-manual.json"
+
+
 def curve_at(points, temp_c):
     """Duty at temp_c for [(millidegrees, pwm)] points, linear between points."""
     t = temp_c * 1000
@@ -155,8 +160,10 @@ class PcNct6798(core.Backend):
         self.ignore = {int(n) for n in self.config.get("ignore", [])}
         self.roles = {int(n): r for n, r in self.config.get("roles", {}).items()
                       if int(n) not in self.ignore}
-        aux = self.config.get("aux", self.config.get("ignore", []))
-        self.aux = {int(n) for n in aux} - set(self.roles)
+        aux = self.config.get("aux")
+        if aux is None:  # absent or null: the ignored headers
+            aux = self.config.get("ignore") or []
+        self.aux = {int(n) for n in aux if int(n) in HEADERS} - set(self.roles)
         self._restoring = set()
 
     def _p(self, n, attr=""):
@@ -371,8 +378,17 @@ class PcNct6798(core.Backend):
             raise Refused(f"header {n} has no k3power curve (on/off and duty only)")
         return role
 
+    def _aux_taken(self):
+        return {int(n) for n in (core.load_json(aux_taken_path()) or {}).get("headers", [])} & self.aux
+
+    def _aux_mark(self, n, taken):
+        marked = self._aux_taken()
+        marked.add(n) if taken else marked.discard(n)
+        core.save_json(aux_taken_path(), {"headers": sorted(marked)})
+
     def manual_headers(self):
-        return [n for n in sorted(set(self.roles) | self.aux) if self._try_int(self._p(n, "enable")) == 1]
+        mine = set(self.roles) | self._aux_taken()  # an aux header someone else left in manual is not ours
+        return [n for n in sorted(mine) if self._try_int(self._p(n, "enable")) == 1]
 
     def _hot(self):
         try:
@@ -399,7 +415,9 @@ class PcNct6798(core.Backend):
         else:
             floor = profiles.ROLE_FLOORS.get(role, profiles.STRICT_FLOOR)
         pwm = max(pwm, floor)
-        if n not in self.aux:  # aux headers have no curve or snapshot to take over
+        if n in self.aux:  # aux headers have no curve or snapshot to take over
+            self._aux_mark(n, True)
+        else:
             self._take_over(n)
         if self._try_int(self._p(n, "enable")) != 1:
             self._write(n, "enable", 1)
@@ -412,19 +430,52 @@ class PcNct6798(core.Backend):
         if self._try_int(self._p(n, "enable")) == 1:
             self._write(n, "", 255)
             self._write(n, "enable", 5)
+        if n in self.aux:
+            self._aux_mark(n, False)
 
     def release_all(self):
         for n in self.manual_headers():
             self.set_auto(n)
 
+    def switch_off(self, n):
+        """Duty 0 or nothing. Unlike set_manual it never clamps: when off cannot be honoured it refuses
+        with no write, so a refused off leaves the fan on its curve. Returns 0."""
+        role = self._role(n)
+        if role == "pump":
+            raise Refused("the pump stays on its hardware curve")
+        if role not in profiles.CASE_LIKE:
+            raise Refused(f"fan {n} ({role}) can never be fully off: its floor is {profiles.ROLE_FLOORS[role]}")
+        try:
+            temp = self._source()[2]
+        except profiles.InvariantError as e:
+            raise Refused(f"off refused, no trusted temperature sensor ({e})") from e
+        if temp >= CASE_OFF_MAX_C:
+            raise Refused(f"fan {n} can be off only below {CASE_OFF_MAX_C} C, the source reads {temp:g} C")
+        return self.set_manual(n, 0)
+
     def guard(self):
-        """Thermal override: manual headers go to full speed when hot. Returns the headers it forced."""
+        """Thermal override for manual headers. At or above MANUAL_HOT_C they go to full speed; at or above
+        CASE_OFF_MAX_C a fan that is off is lifted to its role floor. Returns the headers it changed."""
         manual = self.manual_headers()
-        if not manual or not self._hot():
+        if not manual:
             return []
-        forced = [n for n in manual if self._try_int(self._p(n)) != 255]
-        for n in forced:
-            self._write(n, "", 255)
+        try:
+            temp = self._source()[2]
+        except profiles.InvariantError:
+            temp = None  # no trustworthy sensor: assume hot
+        forced = []
+        for n in manual:
+            cur = self._try_int(self._p(n))
+            if temp is None or temp >= MANUAL_HOT_C:
+                want = 255 if cur != 255 else None
+            elif temp >= CASE_OFF_MAX_C:
+                floor = profiles.ROLE_FLOORS.get(self._role(n), profiles.STRICT_FLOOR)
+                want = floor if cur is not None and cur < floor else None
+            else:
+                want = None
+            if want is not None:
+                self._write(n, "", want)
+                forced.append(n)
         return forced
 
     def set_mode(self, n, mode):

@@ -52,7 +52,7 @@ class Ui:
             self.sensors = self._read_sensors()
             forced = getattr(self.backend, "guard", lambda: [])()
             if forced:
-                self.msg = f"OVERRIDE  hot: fans {forced} forced to full speed"
+                self.msg = f"OVERRIDE  thermal guard raised fans {forced}"
         except (OSError, ValueError, core.Refused, core.Failed, profiles.InvariantError) as e:
             self.msg = f"FAIL  status: {e}"
 
@@ -83,7 +83,7 @@ class Ui:
             if manual and f["pwm"] == 0:
                 self.pending = ("auto", n)  # on: back to the hardware curve
             else:
-                self.confirm = ("manual", (n, 0))
+                self.confirm = ("off", n)  # refused with no write when off is not allowed now
         elif k == ord("0"):
             self.confirm = ("manual", (n, 0))
         elif k in (ord("d"), ord("c")) and f.get("aux"):
@@ -116,11 +116,11 @@ class Ui:
 
     def _manual_action(self, kind, arg):
         b = self.backend
+        if kind == "off":
+            b.switch_off(arg)
+            return f"fan{arg} off (duty 0)"
         if kind in ("manual", "pwm"):
-            duty = b.set_manual(*arg)
-            if arg[1] == 0 and duty:
-                return f"fan{arg[0]} cannot be off now (safety floor or heat): duty {duty}"
-            return f"fan{arg[0]} manual, duty {duty}" + (" (off)" if duty == 0 else "")
+            return f"fan{arg[0]} manual, duty {b.set_manual(*arg)}"
         if kind == "auto":
             b.set_auto(arg)
             return f"fan{arg} back on its hardware curve"
@@ -236,7 +236,7 @@ def _fan_line(f):
     rpm = f"{f['rpm']:5d} rpm" if f["tach"] and f["rpm"] is not None else "  no tach"
     pwm = f["pwm"]
     pct = f" ({round(pwm * 100 / 255):3d}%)" if pwm is not None else ""
-    off = " OFF" if f["enable"] == 1 and pwm == 0 else ""
+    off = (" OFF" + ("" if f["tach"] else " (unconfirmed: no rpm)")) if f["enable"] == 1 and pwm == 0 else ""
     curve = "no curve: on/off and duty only" if f.get("aux") else " ".join(f"{t:g}:{p}" for t, p in f["points"])
     role = "aux" if f.get("aux") else str(f["role"] or "-")
     return (f"  fan{f['n']} {role:8} {rpm}  pwm {pwm}{pct}{off}  en {f['enable']} {'PWM' if f.get('mode') == 1 else 'DC'}"
@@ -318,9 +318,10 @@ def _confirm_text(kind, arg):
         return f"apply {arg}"
     if kind == "restore":
         return "restore the saved snapshot"
+    if kind == "off":
+        return f"fan{arg} OFF (duty 0, only while the CPU is below 55 C; back to auto when you quit)"
     if kind == "manual":
-        what = "OFF (duty 0, only while the CPU is cool)" if arg[1] == 0 else f"manual at duty {arg[1]}"
-        return f"fan{arg[0]} {what} (back to auto when you quit)"
+        return f"fan{arg[0]} manual at duty {arg[1]} (back to auto when you quit)"
     if kind == "mode":
         return f"fan{arg[0]} to {'PWM (4-pin)' if arg[1] else 'DC (3-pin)'} mode"
     return f"write the fan{arg[0]} curve"

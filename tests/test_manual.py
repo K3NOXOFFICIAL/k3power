@@ -151,6 +151,51 @@ class ManualControls(SandboxTest):
         self.assertEqual((self.sys.get("pwm3_enable"), self.sys.get("pwm3")), (5, 255))
         self.assertEqual(b.manual_headers(), [])
 
+    def test_guard_lifts_an_off_fan_once_the_cpu_is_no_longer_cool(self):
+        self.source_temp(50)
+        b = self.backend()
+        b.set_manual(3, 0)
+        self.assertEqual(b.guard(), [])
+        self.source_temp(70)  # above the 55 C off limit, below the 80 C override
+        self.assertEqual(b.guard(), [3])
+        self.assertEqual(self.sys.get("pwm3"), profiles.ROLE_FLOORS["aux"])
+        self.assertEqual(b.guard(), [])
+
+    def test_switch_off_refuses_without_any_write_when_it_cannot_be_honoured(self):
+        self.source_temp(60)
+        b = self.backend()
+        for n in (2, 3, 4, 7):
+            with self.assertRaises(Refused):
+                b.switch_off(n)
+        self.source_temp(40)
+        for n in (4, 7):  # the radiator fan and the pump are never off, even when cool
+            with self.assertRaises(Refused):
+                b.switch_off(n)
+        self.assertEqual(self.io.writes, [])
+        self.assertEqual(self.sys.get("pwm3_enable"), 5)
+        self.assertEqual((b.switch_off(3), b.switch_off(2)), (0, 0))
+
+    def test_release_touches_only_aux_headers_k3power_took_manual(self):
+        self.sys.set("pwm5_enable", 1)  # left in manual by something else
+        self.sys.set("pwm5", 120)
+        self.source_temp(40)
+        b = self.backend()
+        b.set_manual(3, 0)
+        self.assertEqual(b.manual_headers(), [3])
+        self.backend().release_all()  # a fresh process, like `k3power release` after a crash
+        self.assertEqual((self.sys.get("pwm3_enable"), self.sys.get("pwm5_enable"), self.sys.get("pwm5")), (5, 1, 120))
+
+    def test_aux_config_edge_cases(self):
+        core.save_json(config_path(), {**DEFAULT_CONFIG, "aux": None})
+        self.assertEqual(self.backend().aux, {1, 3, 5, 6})  # null = the ignore list
+        core.save_json(config_path(), {**DEFAULT_CONFIG, "aux": [3, 9]})
+        self.assertEqual(self.backend().aux, {3})  # outside the 7 headers is dropped
+
+    def test_aux_header_outside_ignore_still_reports_no_tach(self):
+        core.save_json(config_path(), {**DEFAULT_CONFIG, "ignore": [1, 5, 6], "aux": [3]})
+        fans = {f["n"]: f for f in self.backend().status()["fans"]}
+        self.assertEqual((fans[3]["rpm"], fans[3]["tach"], fans[3]["aux"]), (0, False, True))
+
     def test_cli_release(self):
         self.source_temp(40)
         self.backend().set_manual(4, 100)

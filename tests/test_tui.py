@@ -174,27 +174,28 @@ class FanControlKeys(TuiHelpers):
         self.set_source_temp(40)
         ui = self.fan_ui(3)
         ui.key(ord("o"))
-        self.assertEqual(ui.confirm, ("manual", (3, 0)))
+        self.assertEqual(ui.confirm, ("off", 3))
         ui.key(ord("y"))
         ui.run_pending()
         self.assertEqual((self.sys.get("pwm3_enable"), self.sys.get("pwm3")), (1, 0))
-        self.assertTrue(ui.msg.startswith("OK") and "(off)" in ui.msg, ui.msg)
+        self.assertTrue(ui.msg.startswith("OK") and "off" in ui.msg, ui.msg)
         line = next(s for s, _, _ in tui.render_lines(ui) if s.lstrip().startswith("fan3"))
         self.assertIn("no tach", line)
-        self.assertIn("OFF", line)
+        self.assertIn("OFF (unconfirmed", line)  # no rpm: the register is the only evidence
         ui.key(ord("o"))  # already off: on = back to the hardware curve
         self.assertEqual(ui.pending, ("auto", 3))
         ui.run_pending()
         self.assertEqual(self.sys.get("pwm3_enable"), 5)
 
-    def test_o_on_the_radiator_fan_says_it_cannot_be_off(self):
+    def test_o_on_the_radiator_fan_is_refused_and_changes_nothing(self):
         self.set_source_temp(40)
         ui = self.fan_ui(4)
         ui.key(ord("o"))
         ui.key(ord("y"))
+        before = self.sys.get("pwm4")
         ui.run_pending()
-        self.assertEqual(self.sys.get("pwm4"), profiles.ROLE_FLOORS["cpu"])
-        self.assertIn("cannot be off", ui.msg)
+        self.assertEqual((self.sys.get("pwm4_enable"), self.sys.get("pwm4")), (5, before))
+        self.assertTrue(ui.msg.startswith("FAIL") and "never be fully off" in ui.msg, ui.msg)
 
     def test_aux_fan_has_no_curve_or_mode_keys(self):
         ui = self.fan_ui(3)
