@@ -12,14 +12,17 @@ import threading
 import time
 
 from . import core, hwmon, profiles
-from .backends.pc_nct6798 import TARGET_FULL_MAX_C, TARGET_GAP_C, TARGET_QUIET_C
+from .backends.pc_nct6798 import ROLE_CHOICES, TARGET_FULL_MAX_C, TARGET_GAP_C, TARGET_QUIET_C
 
 BOGUS_C = 120  # unconnected AUXTIN inputs read 127 C
 BAR_FULL, BAR_EMPTY = "█", "░"
 TEMP_WARN_C, TEMP_HOT_C = 80, 88  # same colour thresholds as zenpower
 REFRESH_S = 1.0  # also the thermal-guard period for manual fans
-HELP = "j/k move  Enter/y apply  v verify  o on/off  m manual  +/- duty  0 off  d DC/PWM  c curve  r refresh  q quit"
-FAN_KEYS = {ord(c) for c in "m+=-_0dco"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
+HELP = ("j/k move  Enter/y apply  v verify  o on/off  m manual  +/- duty  0 off  d DC/PWM  c curve"
+        "  p profile  g group  R fan/pump  r refresh  q quit")
+GROUP_LETTERS = "ABCDEFGH"  # names `g` offers for a new group
+GROUP_KEYS = {ord(c) for c in "m+=-_op"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
+FAN_KEYS = {ord(c) for c in "m+=-_0dcopgR"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
 TARGET_KEYS = {curses.KEY_LEFT, curses.KEY_RIGHT, ord("["), ord("]")}
 
 
@@ -30,9 +33,15 @@ def bar(v, lo, hi, width):
     return BAR_FULL * n + BAR_EMPTY * (width - n)
 
 
-def rows(managed=(), locks=()):
+def _next_profile(current):
+    """None (inherit) -> quiet -> balanced -> performance -> None."""
+    options = [None, *profiles.PROFILES]
+    return options[(options.index(current) + 1) % len(options)] if current in options else None
+
+
+def rows(managed=(), locks=(), groups=()):
     return ([("profile", n) for n in profiles.PROFILES] + [("fan", n) for n in managed]
-            + [("target", None)] + [("lock", n) for n in locks] + [("verify", None), ("restore", None)])
+            + [("group", g) for g in groups] + [("target", None)] + [("lock", n) for n in locks] + [("verify", None), ("restore", None)])
 
 
 class Ui:
@@ -59,7 +68,7 @@ class Ui:
     def rows(self):
         managed = [f["n"] for f in self.st.get("fans", []) if _controllable(f)]
         locks = list(self.st.get("unlock", {}))
-        return rows(managed, locks)
+        return rows(managed, locks, sorted(self.st.get("groups", {})))
 
     def _fan_key(self, k, n):
         f = next((x for x in self.st.get("fans", []) if x["n"] == n), None)
@@ -86,6 +95,22 @@ class Ui:
                 self.confirm = ("off", n)  # refused with no write when off is not allowed now
         elif k == ord("0"):
             self.confirm = ("manual", (n, 0))
+        elif k == ord("R"):  # fan <-> pump (and aux): asks first, saved to pc.json
+            cur = "aux" if f.get("aux") else f["role"]
+            nxt = ROLE_CHOICES[(ROLE_CHOICES.index(cur) + 1) % len(ROLE_CHOICES)] if cur in ROLE_CHOICES else ROLE_CHOICES[0]
+            self.confirm = ("role", (n, nxt, cur))
+        elif k == ord("g"):  # none -> each existing group -> a new letter -> none
+            groups = self.st.get("groups", {})
+            names = sorted(g for g, v in groups.items() if v["headers"] != [n])  # its own solo group is the "new" slot
+            free = next((c for c in GROUP_LETTERS if c not in names), None)
+            options = [None, *names, *([free] if free else [])]
+            cur = f.get("group")
+            self.pending = ("group", (n, options[(options.index(cur) + 1) % len(options)] if cur in options else None))
+        elif k == ord("p"):
+            if f.get("aux") or f["role"] in (None, "ignored"):
+                self.msg = f"fan{n} has no curve, so no profile"
+            else:
+                self.confirm = ("hprofile", (n, _next_profile(f.get("assigned"))))
         elif k in (ord("d"), ord("c")) and f.get("aux"):
             self.msg = f"fan{n} has no curve or mode here: o on/off  m manual  +/- duty"
         elif k == ord("d"):
@@ -116,6 +141,28 @@ class Ui:
 
     def _manual_action(self, kind, arg):
         b = self.backend
+        if kind == "role":
+            b.set_role(arg[0], arg[1], allow_unpump=True)  # the confirm text carried the pump warning
+            return f"fan{arg[0]} is now {arg[1]}"
+        if kind == "group":
+            b.set_group(*arg)
+            return f"fan{arg[0]} " + (f"is in group {arg[1]}" if arg[1] else "left its group")
+        if kind == "hprofile":
+            b.set_profile(*arg)
+            self._apply_assigned([arg[0]])
+            return f"fan{arg[0]} profile {arg[1] or 'cleared (group or global profile)'}"
+        if kind == "gprofile":
+            b.set_profile(*arg)
+            self._apply_assigned(b.groups.get(arg[0], []))
+            return f"group {arg[0]} profile {arg[1] or 'cleared (global profile)'}"
+        if kind == "goff":
+            b.group_off(arg)
+            return f"group {arg} off (duty 0)"
+        if kind in ("gmanual", "gpwm"):
+            return f"group {arg[0]} manual, duty {b.group_manual(*arg)}"
+        if kind == "gauto":
+            b.group_auto(arg)
+            return f"group {arg} back on its hardware curves"
         if kind == "off":
             b.switch_off(arg)
             return f"fan{arg} off (duty 0)"
@@ -155,6 +202,7 @@ class Ui:
         if k in (ord("q"), ord("Q"), 27):
             return False
         rs = self.rows()
+        self.sel = min(self.sel, len(rs) - 1)  # rows can shrink: a group vanishes with its last member
         kind, arg = rs[self.sel]
         if k in (curses.KEY_UP, ord("k")):
             self.sel = (self.sel - 1) % len(rs)
@@ -167,6 +215,8 @@ class Ui:
             self.pending = ("verify", None)
         elif kind == "fan" and k in FAN_KEYS:
             self._fan_key(k, arg)
+        elif kind == "group" and k in GROUP_KEYS:
+            self._group_key(k, arg)
         elif kind == "target" and k in TARGET_KEYS:
             self._target_key(k)
         elif kind == "target" and k in (10, 13, curses.KEY_ENTER):
@@ -179,6 +229,35 @@ class Ui:
             else:
                 self.confirm = ("apply" if kind == "profile" else "restore", arg)
         return True
+
+    def _group_key(self, k, name):
+        """Keys on a group row act on every member except the pump."""
+        members = [f for f in self.st.get("fans", []) if f.get("group") == name and f["role"] != "pump"]
+        manual = [f for f in members if f["enable"] == 1]
+        k = {10: ord("m"), 13: ord("m"), curses.KEY_ENTER: ord("m"), curses.KEY_LEFT: ord("-"),
+             curses.KEY_RIGHT: ord("+"), ord("="): ord("+"), ord("_"): ord("-")}.get(k, k)
+        if k == ord("o"):
+            if len(manual) == len(members) and all(f["pwm"] == 0 for f in manual):
+                self.pending = ("gauto", name)  # all off: on = back to the hardware curves
+            else:
+                self.confirm = ("goff", name)
+        elif k == ord("m"):
+            if manual:
+                self.pending = ("gauto", name)
+            else:
+                self.confirm = ("gmanual", (name, max((f["pwm"] or 0 for f in members), default=0) or 255))
+        elif k in (ord("+"), ord("-")):
+            if not manual:
+                self.msg = "press m first: this group is on its hardware curves"
+                return
+            base = max(f["pwm"] or 0 for f in manual) + (5 if k == ord("+") else -5)
+            self.pending = ("gpwm", (name, max(0, min(255, base))))
+        elif k == ord("p"):
+            self.confirm = ("gprofile", (name, _next_profile(self.st["groups"][name].get("profile"))))
+
+    def _apply_assigned(self, headers):
+        if self.backend.apply_assigned(headers):
+            raise core.Failed("profile not applied")
 
     def _target_key(self, k):
         t = self.target
@@ -239,8 +318,9 @@ def _fan_line(f):
     off = (" OFF" + ("" if f["tach"] else " (unconfirmed: no rpm)")) if f["enable"] == 1 and pwm == 0 else ""
     curve = "no curve: on/off and duty only" if f.get("aux") else " ".join(f"{t:g}:{p}" for t, p in f["points"])
     role = "aux" if f.get("aux") else str(f["role"] or "-")
+    tags = (f" grp {f['group']}" if f.get("group") else "") + (f" prof {f['assigned']}" if f.get("assigned") else "")
     return (f"  fan{f['n']} {role:8} {rpm}  pwm {pwm}{pct}{off}  en {f['enable']} {'PWM' if f.get('mode') == 1 else 'DC'}"
-            f"  src {f['source_label']}  | {curve}")
+            f"  src {f['source_label']}{tags}  | {curve}")
 
 
 def render_lines(ui, width=100):
@@ -282,8 +362,11 @@ def render_lines(ui, width=100):
     aux = {f["n"] for f in st["fans"] if f.get("aux")}
     for i, (kind, arg) in enumerate(ui.rows()):
         label = {"profile": f"{arg}" + ("   <- active" if arg == st.get("profile") else ""),
-                 "fan": (f"fan{arg} (no curve) controls: o on/off  m manual/auto  +/- duty" if arg in aux else
-                         f"fan{arg} controls: o on/off  m manual/auto  +/- duty  d DC/PWM  c curve"),
+                 "fan": (f"fan{arg} (no curve) controls: o on/off  m manual/auto  +/- duty  g group  R fan/pump"
+                         if arg in aux else
+                         f"fan{arg} controls: o on/off  m manual/auto  +/- duty  d DC/PWM  c curve"
+                         "  p profile  g group  R fan/pump"),
+                 "group": _group_text(arg, st.get("groups", {}).get(arg)),
                  "verify": "verify fans follow the curve", "restore": "restore saved snapshot",
                  "target": f"temp target: quiet below {ui.target['quiet']} C, full at {ui.target['full']} C"
                            "  (left/right quiet, [ ] full, Enter applies)",
@@ -302,6 +385,14 @@ def render_lines(ui, width=100):
     return [(s[: max(0, width - 1)], a, v) for s, a, v in out]
 
 
+def _group_text(name, group):
+    if not group:
+        return f"group {name}"
+    fans = ",".join(str(n) for n in group["headers"])
+    return (f"group {name}: fans {fans}  profile {group.get('profile') or 'inherit'}"
+            "  (o on/off  m manual/auto  +/- duty  p profile)")
+
+
 def _lock_text(name, knob):
     if knob is None:
         return f"unlock {name}"
@@ -318,6 +409,18 @@ def _confirm_text(kind, arg):
         return f"apply {arg}"
     if kind == "restore":
         return "restore the saved snapshot"
+    if kind == "role":
+        n, new, cur = arg
+        warn = ("  WARNING: this is the loop pump; a pump run as a fan can overheat the CPU" if cur == "pump" else "")
+        return f"fan{n} from {cur} to {new} (saved to pc.json; curves must not be managed){warn}"
+    if kind == "hprofile":
+        return f"fan{arg[0]} own profile: {arg[1] or 'none'}; writes its curve now"
+    if kind == "gprofile":
+        return f"group {arg[0]} profile: {arg[1] or 'none'}; writes the curves of its fans now"
+    if kind == "goff":
+        return f"group {arg} OFF (duty 0, only while the CPU is below 55 C, all fans or none; back to auto when you quit)"
+    if kind == "gmanual":
+        return f"group {arg[0]} manual at duty {arg[1]} (back to auto when you quit)"
     if kind == "off":
         return f"fan{arg} OFF (duty 0, only while the CPU is below 55 C; back to auto when you quit)"
     if kind == "manual":
