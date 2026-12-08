@@ -515,6 +515,8 @@ def run(backend, sysfs_root="/"):
     with release_on_exit(backend):
         try:
             curses.wrapper(lambda scr: App(scr, backend).loop())
+        except KeyboardInterrupt:
+            pass  # Ctrl+C quits like q; release_on_exit still hands manual fans back
         except curses.error as e:
             raise core.Refused(f"the TUI needs a terminal ({e})")
     return 0

@@ -47,3 +47,4 @@
 - TUI: fan rows `R` fan/pump/aux (confirm; pump warning), `g` group (cycle), `p` profile (cycle, writes the curve); group rows `o` on/off, `m` manual/auto, `+/-` duty, `p` profile.
 - Tests 239 OK (was 213). Negative gate: with the feature set aside 27 tests fail or error. Read-only render on the real chip OK; no pc.json written, no live write.
 - Not done: independent review of this branch; live smoke (needs Keno's yes: role switch writes pc.json, profile writes curves); merge feat/fan-onoff and feat/fan-groups into feat/k3power-integrated; CLI commands for groups (TUI only for now).
+- Ctrl+C fix 2026-12-08: `tui.run()` catches KeyboardInterrupt (quit like q; fans still released by release_on_exit). tests/test_tui_quit.py runs the real TUI on a pty against the fake sysfs: Ctrl+C was a traceback before, q was already clean; both exit 0 now. 215 tests OK.
