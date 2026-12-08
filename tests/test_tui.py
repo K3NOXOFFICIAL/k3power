@@ -30,15 +30,16 @@ class TuiTest(TuiHelpers):
     def test_render_shows_header_fans_and_profiles(self):
         text = "\n".join(s for s, _, _ in tui.render_lines(self.ui(), 100))
         self.assertIn("K3POWER", text)
-        self.assertIn("fan2", text)
+        self.assertIn("#2 Case fan", text)
         for name in profiles.PROFILES:
             self.assertIn(name, text)
 
     def test_render_shows_every_fan_header_and_every_sensor(self):
         ui = self.ui()
+        ui.advanced = True  # all sensors are part of the "more details" view
         text = "\n".join(s for s, _, _ in tui.render_lines(ui, 160))
         for n in range(1, 8):
-            self.assertIn(f"fan{n} ", text)
+            self.assertIn(f"#{n} ", text)
         self.assertTrue(ui.sensors)
         for n, label, _ in ui.sensors:
             self.assertIn(f"temp{n} ", text)
@@ -179,9 +180,9 @@ class FanControlKeys(TuiHelpers):
         ui.run_pending()
         self.assertEqual((self.sys.get("pwm3_enable"), self.sys.get("pwm3")), (1, 0))
         self.assertTrue(ui.msg.startswith("OK") and "off" in ui.msg, ui.msg)
-        line = next(s for s, _, _ in tui.render_lines(ui) if s.lstrip().startswith("fan3"))
-        self.assertIn("no tach", line)
-        self.assertIn("OFF (unconfirmed", line)  # no rpm: the register is the only evidence
+        line = next(s for s, _, _ in tui.render_lines(ui) if "#3 " in s)
+        self.assertIn("no rpm", line)
+        self.assertIn("OFF?", line)  # no rpm: the register is the only evidence, so the state carries a ?
         ui.key(ord("o"))  # already off: on = back to the hardware curve
         self.assertEqual(ui.pending, ("auto", 3))
         ui.run_pending()

@@ -10,6 +10,7 @@ class TargetAndLockRows(SandboxTest):
     def setup_ui(self):
         b = PcNct6798(str(self.sys.root), io=self.io, gpu_reader=list, out=lambda *_: None)
         ui = tui.Ui(b)
+        ui.advanced = True  # the power-limit (lock) rows belong to the "more details" view
         ui.refresh()
         return ui
 
@@ -65,7 +66,7 @@ class TargetAndLockRows(SandboxTest):
     def test_render_shows_the_target_and_each_lock_row(self):
         ui = self.setup_ui()
         text = "\n".join(s for s, _, _ in tui.render_lines(ui, 160))
-        self.assertIn("temp target: quiet below 60 C, full at 70 C", text)
+        self.assertIn("temperature target: quiet below 60 C, full speed at 70 C", text)
         for name in UNLOCK_KNOBS:
             self.assertIn(f"unlock {name}", text)
 

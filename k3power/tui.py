@@ -18,11 +18,33 @@ BOGUS_C = 120  # unconnected AUXTIN inputs read 127 C
 BAR_FULL, BAR_EMPTY = "█", "░"
 TEMP_WARN_C, TEMP_HOT_C = 80, 88  # same colour thresholds as zenpower
 REFRESH_S = 1.0  # also the thermal-guard period for manual fans
-HELP = ("j/k move  Enter/y apply  v verify  o on/off  m manual  +/- duty  0 off  d DC/PWM  c curve"
-        "  p profile  g group  R fan/pump  r refresh  q quit")
+IDENTIFY_S = 5  # seconds a fan runs at full speed so you can tell which one it is
+NAME_MAX = 20
+ROLE_NAMES = {"case": "Case fan", "cpu": "CPU fan", "pump": "Pump"}  # default labels; aux headers read "Header N"
+PROFILE_NOTES = {"quiet": "slowest fans, least noise", "balanced": "in between", "performance": "fastest fans, coolest"}
+HELP_LINES = (
+    "HELP   (any key closes this page)",
+    "",
+    "Move with j/k or the up/down arrows. Quit with q or Ctrl+C: fans in manual mode go back to auto.",
+    "",
+    "FANS - select a fan row, then press:",
+    "  o        switch the fan OFF (only while the CPU is cool). Press o again to turn it back on.",
+    "  m        manual speed / back to automatic. Automatic = the fan follows its temperature curve.",
+    "  + and -  faster / slower in manual mode (the left and right arrows do the same).",
+    "  p        profile for this fan: none, quiet, balanced, performance (its own curve).",
+    "  g        group: put the fan in a group. A GROUPS row then acts on all fans in it.",
+    "  R        what this header is: case fan, CPU fan, pump, or aux (no curve: on/off and speed only).",
+    "  i        identify: runs this fan at full speed for 5 seconds so you can hear which one it is.",
+    "  n        rename this header, for example Front fan. Names are saved.",
+    "",
+    "The number (#3) is the chip's output, not the label on the motherboard. Use i and n to map them.",
+    "STATE: auto, MANUAL or OFF. OFF? means the fan has no rpm signal, so a stop cannot be confirmed.",
+    "PROFILE rows: Enter applies quiet / balanced / performance to every fan without its own profile.",
+    "a  show more (all sensors, DC/PWM, curve editor c, power limits)    r  refresh now",
+)
 GROUP_LETTERS = "ABCDEFGH"  # names `g` offers for a new group
 GROUP_KEYS = {ord(c) for c in "m+=-_op"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
-FAN_KEYS = {ord(c) for c in "m+=-_0dcopgR"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
+FAN_KEYS = {ord(c) for c in "m+=-_0dcopgRin"} | {10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT}
 TARGET_KEYS = {curses.KEY_LEFT, curses.KEY_RIGHT, ord("["), ord("]")}
 
 
@@ -54,9 +76,22 @@ class Ui:
         self.log, self.st, self.busy, self.sensors = [], {}, False, []
         self.curve = None  # curve editor: {'n', 'i', 'pts'}
         self.target = {"quiet": 60, "full": 70}  # temp target, applied through backend.target on confirm
+        self.advanced = False  # `a`: all sensors, DC/PWM, curve editor, power limits
+        self.show_help = False  # `?`
+        self.edit = None  # rename prompt: {'n', 'text'}
+        self.identify = None  # (header, deadline): a fan running at full speed to be recognised
+        self.clock = time.monotonic
+
+    def _end_identify(self):
+        n, self.identify = self.identify[0], None
+        self.backend.set_auto(n)
+        self.msg = f"fan{n} back on auto"
 
     def refresh(self):
         try:
+            if self.identify and self.clock() >= self.identify[1]:
+                self._end_identify()
+            getattr(self.backend, "reload_config", lambda: None)()  # pc.json may have changed elsewhere
             self.st = self.backend.status()
             self.sensors = self._read_sensors()
             forced = getattr(self.backend, "guard", lambda: [])()
@@ -67,7 +102,7 @@ class Ui:
 
     def rows(self):
         managed = [f["n"] for f in self.st.get("fans", []) if _controllable(f)]
-        locks = list(self.st.get("unlock", {}))
+        locks = list(self.st.get("unlock", {})) if self.advanced else []
         return rows(managed, locks, sorted(self.st.get("groups", {})))
 
     def _fan_key(self, k, n):
@@ -95,6 +130,13 @@ class Ui:
                 self.confirm = ("off", n)  # refused with no write when off is not allowed now
         elif k == ord("0"):
             self.confirm = ("manual", (n, 0))
+        elif k == ord("i"):
+            if manual:
+                self.msg = f"fan{n} is in manual mode already: use + and - to change its speed"
+            else:
+                self.pending = ("identify", n)
+        elif k == ord("n"):
+            self.edit = {"n": n, "text": f.get("name") or ""}
         elif k == ord("R"):  # fan <-> pump (and aux): asks first, saved to pc.json
             cur = "aux" if f.get("aux") else f["role"]
             nxt = ROLE_CHOICES[(ROLE_CHOICES.index(cur) + 1) % len(ROLE_CHOICES)] if cur in ROLE_CHOICES else ROLE_CHOICES[0]
@@ -141,6 +183,15 @@ class Ui:
 
     def _manual_action(self, kind, arg):
         b = self.backend
+        if kind == "rename":
+            b.set_name(*arg)
+            return f"header {arg[0]} named {arg[1].strip()!r}" if arg[1].strip() else f"header {arg[0]} name cleared"
+        if kind == "identify":
+            if self.identify:
+                self._end_identify()  # one fan at a time
+            b.set_manual(arg, 255)
+            self.identify = (arg, self.clock() + IDENTIFY_S)
+            return f"fan{arg} runs at full speed for {IDENTIFY_S} s: listen for which fan it is"
         if kind == "role":
             b.set_role(arg[0], arg[1], allow_unpump=True)  # the confirm text carried the pump warning
             return f"fan{arg[0]} is now {arg[1]}"
@@ -189,6 +240,11 @@ class Ui:
 
     def key(self, k):
         """Handle one key. Returns False when the UI should quit."""
+        if self.edit is not None:
+            return self._edit_key(k)
+        if self.show_help:
+            self.show_help = False
+            return True
         if self.confirm:
             if k in (ord("y"), 10, 13, curses.KEY_ENTER):
                 self.pending, self.confirm = self.confirm, None
@@ -211,6 +267,12 @@ class Ui:
         elif k == ord("r"):
             self.refresh()
             self.msg = "refreshed"
+        elif k == ord("?"):
+            self.show_help = True
+        elif k == ord("a"):
+            self.advanced = not self.advanced
+            self.sel = min(self.sel, len(self.rows()) - 1)
+            self.msg = "more details " + ("on" if self.advanced else "off")
         elif k == ord("v"):
             self.pending = ("verify", None)
         elif kind == "fan" and k in FAN_KEYS:
@@ -228,6 +290,19 @@ class Ui:
                 self.pending = ("verify", None)
             else:
                 self.confirm = ("apply" if kind == "profile" else "restore", arg)
+        return True
+
+    def _edit_key(self, k):
+        """Rename prompt: type, Backspace, Enter saves (empty clears), Esc cancels."""
+        e = self.edit
+        if k in (10, 13, curses.KEY_ENTER):
+            self.pending, self.edit = ("rename", (e["n"], e["text"])), None
+        elif k == 27:
+            self.edit, self.msg = None, "rename cancelled"
+        elif k in (127, 8, curses.KEY_BACKSPACE):
+            e["text"] = e["text"][:-1]
+        elif 32 <= k < 127 and len(e["text"]) < NAME_MAX:
+            e["text"] += chr(k)
         return True
 
     def _group_key(self, k, name):
@@ -306,16 +381,51 @@ def _controllable(f):
     return f["role"] not in (None, "ignored") or bool(f.get("aux"))
 
 
-def _fan_line(f):
-    rpm = f"{f['rpm']:5d} rpm" if f["tach"] and f["rpm"] is not None else "  no tach"
-    pwm = f["pwm"]
-    pct = f" ({round(pwm * 100 / 255):3d}%)" if pwm is not None else ""
-    off = (" OFF" + ("" if f["tach"] else " (unconfirmed: no rpm)")) if f["enable"] == 1 and pwm == 0 else ""
-    curve = "no curve: on/off and duty only" if f.get("aux") else " ".join(f"{t:g}:{p}" for t, p in f["points"])
-    role = "aux" if f.get("aux") else str(f["role"] or "-")
-    tags = (f" grp {f['group']}" if f.get("group") else "") + (f" prof {f['assigned']}" if f.get("assigned") else "")
-    return (f"  fan{f['n']} {role:8} {rpm}  pwm {pwm}{pct}{off}  en {f['enable']} {'PWM' if f.get('mode') == 1 else 'DC'}"
-            f"  src {f['source_label']}{tags}  | {curve}")
+def fan_name(f):
+    """Label of a header: the saved name, else a plain default from its role."""
+    if f.get("name"):
+        return f["name"]
+    return ROLE_NAMES.get(None if f.get("aux") else f.get("role"), f"Header {f['n']}")
+
+
+def _fan_state(f):
+    if f["enable"] == 1:
+        if f["pwm"] == 0:
+            return "OFF" if f["tach"] else "OFF?"  # no rpm signal: a stop cannot be confirmed
+        return "MANUAL"
+    return "auto"
+
+
+FAN_HEAD = " " * 7 + "NAME".ljust(17) + "SPEED".ljust(11) + "DUTY".ljust(6) + "STATE".ljust(8) + "GROUP".ljust(6) + "PROFILE"
+
+
+def _fan_row(f, mark, advanced):
+    rpm = f"{f['rpm']:>5} rpm" if f["tach"] and f["rpm"] is not None else "   no rpm"
+    duty = f"{round(f['pwm'] * 100 / 255):>3}%" if f["pwm"] is not None else "   -"
+    row = (f"  {mark} #{f['n']} {fan_name(f):<16} {rpm}  {duty}  {_fan_state(f):<7} "
+           f"{(f.get('group') or '-'):<5} {f.get('assigned') or '-'}")
+    if advanced:
+        curve = "no curve" if f.get("aux") else " ".join(f"{t:g}:{p}" for t, p in f["points"])
+        row += f"   [{'PWM' if f.get('mode') == 1 else 'DC'}  src {f['source_label']}  {curve}]"
+    return row
+
+
+SECTIONS = {"profile": "PROFILE   (Enter applies it to every fan without its own profile)",
+            "fan": "FANS", "group": "GROUPS   (a group row acts on all its fans)"}
+
+
+def _row_label(kind, arg, ui, fans):
+    st = ui.st
+    if kind == "profile":
+        return f"{arg:<12} {PROFILE_NOTES.get(arg, '')}" + ("   <- active" if arg == st.get("profile") else "")
+    if kind == "group":
+        return _group_text(arg, st.get("groups", {}).get(arg), fans)
+    if kind == "target":
+        return f"temperature target: quiet below {ui.target['quiet']} C, full speed at {ui.target['full']} C"
+    if kind == "lock":
+        return _lock_text(arg, st.get("unlock", {}).get(arg))
+    return {"verify": "check that the fans follow their curve",
+            "restore": "restore the stock curves saved before k3power changed them"}[kind]
 
 
 def render_lines(ui, width=100):
@@ -323,8 +433,10 @@ def render_lines(ui, width=100):
     st, out = ui.st, []
     if not st:
         return [(" K3POWER  loading...", "rev", None)]
+    if ui.show_help:
+        return [(line, "bold" if i == 0 else "plain", None)[:3] for i, line in enumerate(HELP_LINES)]
     prof = st.get("profile") or ("stock" if not st.get("managed") else "?")
-    out.append((f" K3POWER  {st['host']}  {st['backend']}  profile {prof} ", "rev", None))
+    out.append((f" K3POWER  {st['host']}  profile {prof} ", "rev", None))
     out.append(("", "plain", None))
     t = st["temps"]
     src = t["source"]
@@ -337,36 +449,34 @@ def render_lines(ui, width=100):
         if g.get("temp_c") is not None:
             out.append((f"      gpu{g['index']:g} {g['temp_c']:5.1f}C {bar(g['temp_c'], 30, 100, 20)}"
                         f"  fan {g.get('fan_pct')}%  {g.get('power_w')} W", "temp", g["temp_c"]))
-    c = st["cpu"]
-    out.append((f"      PL1 {c['pl1_w']} W  governor {c['governor']}  EPP {c['epp']}", "dim", None))
-    out.append(("", "plain", None))
-    out.append(("SENSORS", "bold", None))
-    for n, label, v in ui.sensors:
-        if v is None:
-            out.append((f"  temp{n} {label:16}   n/a", "dim", None))
-        elif v >= BOGUS_C:
-            out.append((f"  temp{n} {label:16} {v:5.1f}C  (unconnected input)", "dim", None))
-        else:
-            out.append((f"  temp{n} {label:16} {v:5.1f}C {bar(v, 20, 100, 20)}", "temp", v))
-    out.append(("", "plain", None))
-    out.append(("FANS", "bold", None))
-    for f in st["fans"]:
-        out.append((_fan_line(f), "plain" if _controllable(f) else "dim", None))
-    out.append(("", "plain", None))
-    out.append(("PROFILE", "bold", None))
-    aux = {f["n"] for f in st["fans"] if f.get("aux")}
+    if ui.advanced:
+        c = st["cpu"]
+        out.append((f"      PL1 {c['pl1_w']} W  governor {c['governor']}  EPP {c['epp']}", "dim", None))
+        out.append(("", "plain", None))
+        out.append(("SENSORS", "bold", None))
+        for n, label, v in ui.sensors:
+            if v is None:
+                out.append((f"  temp{n} {label:16}   n/a", "dim", None))
+            elif v >= BOGUS_C:
+                out.append((f"  temp{n} {label:16} {v:5.1f}C  (unconnected input)", "dim", None))
+            else:
+                out.append((f"  temp{n} {label:16} {v:5.1f}C {bar(v, 20, 100, 20)}", "temp", v))
+    fans = {f["n"]: f for f in st["fans"]}
+    section = None
     for i, (kind, arg) in enumerate(ui.rows()):
-        label = {"profile": f"{arg}" + ("   <- active" if arg == st.get("profile") else ""),
-                 "fan": (f"fan{arg} (no curve) controls: o on/off  m manual/auto  +/- duty  g group  R fan/pump"
-                         if arg in aux else
-                         f"fan{arg} controls: o on/off  m manual/auto  +/- duty  d DC/PWM  c curve"
-                         "  p profile  g group  R fan/pump"),
-                 "group": _group_text(arg, st.get("groups", {}).get(arg)),
-                 "verify": "verify fans follow the curve", "restore": "restore saved snapshot",
-                 "target": f"temp target: quiet below {ui.target['quiet']} C, full at {ui.target['full']} C"
-                           "  (left/right quiet, [ ] full, Enter applies)",
-                 "lock": _lock_text(arg, ui.st.get("unlock", {}).get(arg))}[kind]
-        out.append((f"  {'>' if i == ui.sel else ' '} {label}", "sel" if i == ui.sel else "plain", None))
+        head = SECTIONS.get(kind, "TOOLS")
+        if head != section:
+            section = head
+            out += [("", "plain", None), (head, "bold", None)]
+            if kind == "fan":
+                out.append((FAN_HEAD, "dim", None))
+        mark = ">" if i == ui.sel else " "
+        line = _fan_row(fans[arg], mark, ui.advanced) if kind == "fan" else f"  {mark} {_row_label(kind, arg, ui, fans)}"
+        out.append((line, "sel" if i == ui.sel else "plain", None))
+    if ui.advanced:
+        for f in st["fans"]:
+            if not _controllable(f):
+                out.append((f"    #{f['n']} not controlled by k3power (listed under ignore in pc.json)", "dim", None))
     for line in ui.log[-6:]:
         out.append((f"    {line}", "dim", None))
     if ui.curve:
@@ -380,12 +490,11 @@ def render_lines(ui, width=100):
     return [(s[: max(0, width - 1)], a, v) for s, a, v in out]
 
 
-def _group_text(name, group):
+def _group_text(name, group, fans):
     if not group:
         return f"group {name}"
-    fans = ",".join(str(n) for n in group["headers"])
-    return (f"group {name}: fans {fans}  profile {group.get('profile') or 'inherit'}"
-            "  (o on/off  m manual/auto  +/- duty  p profile)")
+    members = ", ".join(f"#{n} {fan_name(fans[n])}" if n in fans else f"#{n}" for n in group["headers"])
+    return f"group {name}: {members}   profile {group.get('profile') or '-'}"
 
 
 def _lock_text(name, knob):
@@ -425,12 +534,34 @@ def _confirm_text(kind, arg):
     return f"write the fan{arg[0]} curve"
 
 
+def key_hint(ui):
+    """Keys that work on the selected row, in words."""
+    rs = ui.rows()
+    tail = "  ? help  a " + ("less" if ui.advanced else "more") + "  q quit"
+    if not rs:
+        return "q quit"
+    kind, arg = rs[min(ui.sel, len(rs) - 1)]
+    if kind == "fan":
+        f = next((x for x in ui.st.get("fans", []) if x["n"] == arg), {})
+        keys = ("o on/off  m manual  +/- speed" + ("" if f.get("aux") else "  p profile")
+                + "  g group  R role  i identify  n name")
+        return keys + ("  d DC/PWM  c curve" if ui.advanced else "") + tail
+    return {"group": "o on/off  m manual/auto  +/- speed  p profile",
+            "profile": "Enter apply this profile to all fans without their own",
+            "target": "left/right quiet-below  [ ] full-at  Enter apply",
+            "lock": "Enter explains this power limit", "verify": "Enter check the fans now",
+            "restore": "Enter restore the stock curves"}[kind] + tail
+
+
 def bottom_lines(ui):
-    """(prompt-or-message, style) and the help line."""
+    """(prompt-or-message, style) and the key hint line."""
+    if ui.edit is not None:
+        return (f" Name for header {ui.edit['n']}: {ui.edit['text']}_   Enter saves (empty clears), Esc cancels",
+                "warn", f"type a name, up to {NAME_MAX} characters")
     if ui.confirm:
         what = _confirm_text(*ui.confirm)
-        return f" {what}? y/Enter = yes, any other key = no", "warn", HELP
-    return ui.msg, "bold", HELP
+        return f" {what}? y/Enter = yes, any other key = no", "warn", key_hint(ui)
+    return ui.msg, "bold", key_hint(ui)
 
 
 def temp_attr(v):

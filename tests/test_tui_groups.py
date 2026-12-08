@@ -138,8 +138,9 @@ class TuiGroups(SandboxTest):
         b.set_profile(2, "quiet")
         ui = self.ui()
         text = [s for s, _, _ in tui.render_lines(ui, 200)]
-        self.assertTrue(any(s.lstrip().startswith("fan2") and "grp A" in s and "prof quiet" in s for s in text))
-        self.assertTrue(any("group A: fans 2" in s for s in text))
+        row = next(s for s in text if "#2 Case fan" in s and "MANUAL" not in s and "group" not in s)
+        self.assertTrue(row.rstrip().endswith("A     quiet"), row)  # GROUP and PROFILE columns
+        self.assertTrue(any("group A: #2 Case fan" in s for s in text))
 
     def test_selection_survives_a_group_row_disappearing(self):
         b = self.backend()

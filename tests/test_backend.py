@@ -42,7 +42,7 @@ class StatusAndDryRun(SandboxTest):
                                "unlock"})
         self.assertEqual(st["backend"], "pc_nct6798")
         self.assertEqual(len(st["fans"]), 7)
-        self.assertEqual(set(st["fans"][0]), {"n", "role", "aux", "group", "assigned", "rpm", "tach", "pwm", "enable",
+        self.assertEqual(set(st["fans"][0]), {"n", "role", "aux", "group", "assigned", "name", "rpm", "tach", "pwm", "enable",
                                               "mode", "temp_sel", "source_label", "points"})
         self.assertEqual([f["aux"] for f in st["fans"]], [True, False, True, False, True, True, False])
         self.assertEqual([f["tach"] for f in st["fans"]], [False, True, False, True, False, False, True])

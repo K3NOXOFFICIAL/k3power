@@ -34,6 +34,7 @@ AUX_ROLE = "aux"
 AUX_WRITABLE = {"enable", ""}
 ROLE_CHOICES = ("case", "cpu", "pump", AUX_ROLE)  # what the TUI cycles a header through
 GROUP_NAME = re.compile(r"[A-Za-z0-9_-]{1,16}")
+NAME_TEXT = re.compile(r"[\w .+/#()-]{1,20}")  # header labels
 DEFAULT_CONFIG = {"chip": CHIP, "roles": {"2": "case", "4": "cpu", "7": "pump"},
                   "ignore": [1, 3, 5, 6], "aux": [1, 3, 5, 6],
                   "source": "PECI Agent 0", "source_fallback": "CPUTIN"}
@@ -186,11 +187,15 @@ class PcNct6798(core.Backend):
                 self.groups[str(name)] = members
         profs = self.config.get("profiles")
         self.assign = {str(k): v for k, v in profs.items()} if isinstance(profs, dict) else {}
+        names = self.config.get("names")
+        self.names = {str(k): str(v) for k, v in names.items()} if isinstance(names, dict) else {}
 
     def _reload(self):
         """Re-read pc.json before a config change, so a save never undoes an edit made elsewhere."""
         self.config = copy.deepcopy(core.load_json(config_path()) or DEFAULT_CONFIG)
         self._parse_config()
+
+    reload_config = _reload  # the TUI calls this between actions, so a long-running screen sees outside edits
 
     def _p(self, n, attr=""):
         return self.chip / (f"pwm{n}_{attr}" if attr else f"pwm{n}")
@@ -582,6 +587,20 @@ class PcNct6798(core.Backend):
         self._save_config()
         return True
 
+    def set_name(self, n, text):
+        """Label for a header ("Front fan"), saved to pc.json; empty text clears it. Any of the 7 headers."""
+        self._reload()
+        if n not in HEADERS:
+            raise Refused(f"no header {n}")
+        text = (text or "").strip()
+        if text and not NAME_TEXT.fullmatch(text):
+            raise Refused("names are 1..20 letters, digits, spaces or . + / # ( ) -")
+        names = {k: v for k, v in self.names.items() if k != str(n)}
+        if text:
+            names[str(n)] = text
+        self.config["names"] = names
+        self._save_config()
+
     def set_group(self, n, name):
         """Put header n in group `name` (created on first use), or take it out with None. One group per header."""
         self._reload()
@@ -771,7 +790,7 @@ class PcNct6798(core.Backend):
             fans.append({
                 "n": n, "role": self.roles.get(n, "ignored" if n in self.ignore else None),
                 "aux": n in self.aux,  # on/off and duty only; no curve, mode or profile
-                "group": self.group_of(n), "assigned": self.assign.get(str(n)),
+                "group": self.group_of(n), "assigned": self.assign.get(str(n)), "name": self.names.get(str(n)),
                 "rpm": rpm,
                 # 3-pin fans report no rpm, so rpm 0 on an ignored header is not proof it is empty.
                 "tach": not (rpm == 0 and (n in self.ignore or n in self.aux)),
