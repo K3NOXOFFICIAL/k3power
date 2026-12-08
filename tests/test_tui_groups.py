@@ -84,6 +84,15 @@ class TuiGroups(SandboxTest):
         self.assertIsNone(ui.confirm)
         self.assertIn("no curve", ui.msg)
 
+    def test_p_on_a_manual_fan_is_refused_and_saves_nothing(self):
+        ui = self.ui()
+        self.backend().set_manual(2, 120)
+        ui.refresh()
+        self.on_row(ui, "fan", 2)
+        self.do(ui, ord("p"))
+        self.assertIn("REFUSED", ui.msg)
+        self.assertEqual(self.backend().assign, {})
+
     def test_group_row_off_and_on_for_fans_without_rpm(self):
         b = self.backend()
         b.set_group(3, "A")

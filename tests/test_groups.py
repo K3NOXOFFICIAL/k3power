@@ -176,6 +176,52 @@ class GroupsBackend(SandboxTest):
         self.assertEqual(b.group_manual("A", 100), {3: 100})
         self.assertEqual(self.sys.get("pwm7_enable"), 5)
 
+    # -- review findings 2026-12-08 --
+
+    def test_a_config_change_made_elsewhere_is_not_undone_by_a_later_save(self):
+        tui_a = self.backend()
+        tui_a.set_role(7, "case", allow_unpump=True)
+        other = self.backend()  # a second TUI, the CLI or a hand edit puts the pump back
+        other.set_role(7, "pump")
+        tui_a.set_group(2, "A")  # saves from a stale in-memory config
+        fresh = self.backend()
+        self.assertEqual((fresh.role_of(7), fresh.groups), ("pump", {"A": [2]}))
+
+    def test_clearing_a_profile_gives_the_header_its_stock_curve_back(self):
+        stock = self.sys.points(2)
+        b = self.backend()
+        b.assign_profile(2, "quiet")
+        self.assertEqual(self.sys.points(2), chip_points(profiles.curve("quiet", "case")))
+        b.assign_profile(2, None)
+        self.assertEqual(self.sys.points(2), stock)
+        self.assertEqual(self.backend().assign, {})
+
+    def test_a_refused_profile_change_is_not_saved(self):
+        self.source_temp(40)
+        b = self.backend()
+        b.set_manual(2, 120)
+        with self.assertRaises(Refused):
+            b.assign_profile(2, "quiet")
+        self.assertEqual(self.backend().assign, {})
+        b.set_group(2, "A")
+        with self.assertRaises(Refused):
+            b.assign_profile("A", "quiet")
+        self.assertEqual(self.backend().assign, {})
+
+    def test_group_step_moves_only_members_already_in_manual(self):
+        self.source_temp(40)
+        b = self.backend()
+        b.set_group(3, "A")
+        b.set_group(5, "A")
+        b.set_manual(3, 100)
+        self.assertEqual(b.group_step("A", -5), {3: 95})
+        self.assertEqual((self.sys.get("pwm3"), self.sys.get("pwm5_enable")), (95, 5))
+
+    def test_hand_edited_config_with_bad_types_still_starts(self):
+        core.save_json(config_path(), {**DEFAULT_CONFIG, "groups": {"A": ["x"], "B": 2, "C": [2]}, "profiles": []})
+        b = self.backend()
+        self.assertEqual((b.groups, b.assign), ({"C": [2]}, {}))
+
     def test_status_reports_groups_and_assignments(self):
         b = self.backend()
         b.set_group(2, "A")

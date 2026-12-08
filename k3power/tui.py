@@ -148,18 +148,18 @@ class Ui:
             b.set_group(*arg)
             return f"fan{arg[0]} " + (f"is in group {arg[1]}" if arg[1] else "left its group")
         if kind == "hprofile":
-            b.set_profile(*arg)
-            self._apply_assigned([arg[0]])
-            return f"fan{arg[0]} profile {arg[1] or 'cleared (group or global profile)'}"
+            b.assign_profile(*arg)
+            return f"fan{arg[0]} profile {arg[1] or 'cleared (group, global or stock curve)'}"
         if kind == "gprofile":
-            b.set_profile(*arg)
-            self._apply_assigned(b.groups.get(arg[0], []))
-            return f"group {arg[0]} profile {arg[1] or 'cleared (global profile)'}"
+            b.assign_profile(*arg)
+            return f"group {arg[0]} profile {arg[1] or 'cleared (global or stock curves)'}"
         if kind == "goff":
             b.group_off(arg)
             return f"group {arg} off (duty 0)"
-        if kind in ("gmanual", "gpwm"):
+        if kind == "gmanual":
             return f"group {arg[0]} manual, duty {b.group_manual(*arg)}"
+        if kind == "gpwm":  # arg = (group, step): only members already in manual mode move
+            return f"group {arg[0]} duty {b.group_step(*arg)}"
         if kind == "gauto":
             b.group_auto(arg)
             return f"group {arg} back on its hardware curves"
@@ -250,14 +250,9 @@ class Ui:
             if not manual:
                 self.msg = "press m first: this group is on its hardware curves"
                 return
-            base = max(f["pwm"] or 0 for f in manual) + (5 if k == ord("+") else -5)
-            self.pending = ("gpwm", (name, max(0, min(255, base))))
+            self.pending = ("gpwm", (name, 5 if k == ord("+") else -5))
         elif k == ord("p"):
             self.confirm = ("gprofile", (name, _next_profile(self.st["groups"][name].get("profile"))))
-
-    def _apply_assigned(self, headers):
-        if self.backend.apply_assigned(headers):
-            raise core.Failed("profile not applied")
 
     def _target_key(self, k):
         t = self.target

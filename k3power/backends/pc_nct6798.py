@@ -174,12 +174,23 @@ class PcNct6798(core.Backend):
             aux = self.config.get("ignore") or []
         self.aux = {int(n) for n in aux if int(n) in HEADERS} - set(self.roles)
         self.groups, seen = {}, set()
-        for name in sorted(self.config.get("groups") or {}):  # a header sits in one group: the first name keeps it
-            members = sorted({int(n) for n in self.config["groups"][name] if int(n) in HEADERS} - seen)
+        raw = self.config.get("groups")
+        raw = raw if isinstance(raw, dict) else {}
+        for name in sorted(raw, key=str):  # a header sits in one group: the first name keeps it
+            try:
+                members = sorted({int(n) for n in raw[name] if int(n) in HEADERS} - seen)
+            except (TypeError, ValueError):
+                continue  # a hand-edited entry of the wrong type is skipped, not fatal
             seen.update(members)
             if members:
                 self.groups[str(name)] = members
-        self.assign = {str(k): v for k, v in (self.config.get("profiles") or {}).items()}
+        profs = self.config.get("profiles")
+        self.assign = {str(k): v for k, v in profs.items()} if isinstance(profs, dict) else {}
+
+    def _reload(self):
+        """Re-read pc.json before a config change, so a save never undoes an edit made elsewhere."""
+        self.config = copy.deepcopy(core.load_json(config_path()) or DEFAULT_CONFIG)
+        self._parse_config()
 
     def _p(self, n, attr=""):
         return self.chip / (f"pwm{n}_{attr}" if attr else f"pwm{n}")
@@ -374,7 +385,29 @@ class PcNct6798(core.Backend):
     def apply_assigned(self, headers=None):
         """Apply the own and group profiles, with the profile in the state as the default for the rest."""
         current = (core.load_json(state_path()) or {}).get("profile")
-        return self.apply(current if current in profiles.PROFILES else None, headers=headers)
+        default = current if current in profiles.PROFILES else None
+        rc = self.apply(default, headers=headers)
+        if rc:
+            return rc
+        # A header left with no profile at all gets its stock curve back, so the chip matches the config.
+        bare = [n for n in (self.roles if headers is None else headers)
+                if n in self.roles and self.profile_for(n, default) is None]
+        if bare and self._managed():
+            self.release_curves(bare)
+        return 0
+
+    def release_curves(self, headers):
+        """Write the stock curve (from the snapshot) back to these headers only."""
+        snap = core.load_json(snapshot_path())
+        targets = {int(n): {k: h[k] for k in ("temp_sel", "step_up_time", "step_down_time", "points")}
+                   for n, h in (snap or {}).get("headers", {}).items() if int(n) in headers and int(n) in self.roles}
+        if not targets:
+            return
+        self._restoring = set(targets)
+        try:
+            self._execute(self._plan(targets))
+        finally:
+            self._restoring = set()
 
     def restore(self):
         snap = core.load_json(snapshot_path())
@@ -520,6 +553,7 @@ class PcNct6798(core.Backend):
         """Fan or pump (or aux) mode of one header, saved to pc.json. Returns False when nothing changed.
         Refused while curves are managed (restore first), while the fan is manual, and for the pump unless
         allow_unpump: a loop pump driven like a fan can overheat the CPU."""
+        self._reload()
         if n not in HEADERS:
             raise Refused(f"no header {n}")
         if role not in ROLE_CHOICES:
@@ -550,6 +584,7 @@ class PcNct6798(core.Backend):
 
     def set_group(self, n, name):
         """Put header n in group `name` (created on first use), or take it out with None. One group per header."""
+        self._reload()
         self._role(n)
         if name is not None and not GROUP_NAME.fullmatch(name):
             raise Refused(f"group names are 1..16 letters, digits, - or _, not {name!r}")
@@ -566,6 +601,7 @@ class PcNct6798(core.Backend):
         apply_assigned writes the curves."""
         if profile is not None and profile not in profiles.PROFILES:
             raise Refused(f"unknown profile {profile!r}")
+        self._reload()
         if isinstance(target, int):
             if target not in self.roles:
                 raise Refused(f"header {target} has no curve role, so no profile")
@@ -600,6 +636,35 @@ class PcNct6798(core.Backend):
     def group_auto(self, name):
         for n in self.group_members(name):
             self.set_auto(n)
+
+    def group_step(self, name, delta):
+        """Move the duty of every member already in manual mode by `delta`; fans on auto are left alone."""
+        manual = set(self.manual_headers())
+        return {n: self.set_manual(n, (self._try_int(self._p(n)) or 0) + delta)
+                for n in self.group_members(name) if n in manual}
+
+    def assign_profile(self, target, profile):
+        """Set the profile of a header (int) or group (str), None clears it, and write the curves now.
+        Nothing is saved when a member is in manual mode or the write fails: the old assignment is restored."""
+        self._reload()
+        members = [target] if isinstance(target, int) else list(self.groups.get(target, []))
+        busy = sorted(set(members) & set(self.roles) & set(self.manual_headers()))
+        if busy:
+            raise Refused(f"fans {busy} are in manual mode: put them back on auto first")
+        before = dict(self.assign)
+        self.set_profile(target, profile)
+        try:
+            rc = self.apply_assigned(members)
+        except (Refused, Failed, OSError, ValueError):
+            rc = 1
+            raise
+        finally:
+            if rc:
+                self.config["profiles"] = before
+                self._save_config()
+        if rc:
+            raise Failed("profile not applied")
+        return rc
 
     def guard(self):
         """Thermal override for manual headers. At or above MANUAL_HOT_C they go to full speed; at or above
