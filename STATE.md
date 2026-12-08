@@ -32,3 +32,36 @@
 ## Update 2026-12-04 late: manual fan controls (Keno said yes, relaxes SPEC v0)
 - feat/zenbook 6b15a2c + 13f59f1: backend set_manual/set_auto/release_all/guard/set_mode/set_curve (managed headers only, enable 1/5, mode 0/1, base pwm only in manual). Floors: radiator never below cpu floor, case fan 0 only below 55 C, 255 at/above 80 C or with no trusted sensor, pump untouched. TUI: fan rows (m manual/auto, +/- duty, 0 off, d DC/PWM, c curve editor), guard every 1 s, release to auto on exit/SIGTERM. `k3power release` = every manual fan back to auto (use after a crash). 174 tests green. Not run on real fans (no live writes yet).
 - Headers 1/3/5/6 stay unmanaged: name them under roles in ~/.config/k3power/pc.json to control them. A kill -9 leaves manual fans at their last duty: run `k3power release`.
+
+## Update 2026-12-05 (goal: quieter PC + laptop, targets, exit safety) — HANDOFF, nothing committed
+- Verified: build/k3power-v0 (= feat/zenbook, e1a72a9): 174 tests OK. Live `k3power verify` OK on headers 2, 4, 7 after the reboot of 2026-12-04 20:38. Fans 2, 4, 7 in enable 5 (SmartFan IV). No manual mode active. Stopgap unit `k3power-guard` not running.
+- SIGHUP/SIGTERM: `tui.run()` already installs handlers and releases in `finally`. No test pins it yet.
+- Laptop (kenos-laptop): reachable with `ssh -F /dev/null keno@<tailnet IP>`. The kenos-pc ssh client config has a permission error (`/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf`); not changed. Zenpower offers: fan boost on/off (EC auto or full, no curves), temp target, turbo toggle, EPP and platform profile. Zenbook fan curves do not exist: do not fake them.
+- Worktrees created, no commits: `~/k3power-wt-exit` (feat/fan-exit-safety) and `~/k3power-wt-targets` (feat/fan-targets), both from e1a72a9.
+- BLOCKED: the Agent tool rejected both builder launches. A hook changed each prompt after the classifier reviewed it (it added context-mode boilerplate), so the classifier gave no verdict. Not re-issued, not routed around (fleet §2).
+
+## Next steps as of 2026-12-05
+1. Keno decides: unblock the Agent tool (turn off the prompt-rewriting hook, or leave auto mode), or approve doing the two jobs inline.
+2. Exit safety (feat/fan-exit-safety): move the signal and release logic into a helper; `tests/test_exit_safety.py` runs a child process and sends SIGHUP and SIGTERM; the SIGHUP test must FAIL with the handler removed.
+3. Targets (feat/fan-targets): `target_points(quiet_below_c, full_at_c, quiet_pwm)` through `set_curve` only (quiet_below 40..75, full_at 5 above it up to 80); CLI `k3power target ... [--dry-run]`; `unlock_status()` read-only (PL1, PL2, EPP, no_turbo; `{}` on the base class); extend the printed `root-script` (NEEDS KENO, never run); `tests/test_targets.py`.
+4. TUI rows for target and lock state (locked or unlocked), on top of the merged branches. Keep the zenpower look.
+5. Fresh reviewer on the diff: set_manual, release, guard, signals, target path. Review before any live write.
+6. Live smoke on fans 2 and 4 (manual on, off, release): needs Keno's yes in chat.
+7. Root unlock script: Keno runs it. It needs Keno's yes in chat.
+8. Laptop install: needs Keno's yes in chat.
+9. Flagged for the reviewer, not built: a heartbeat watchdog to release fans after kill -9 or OOM.
+10. 2026-12-05, later: Keno chose "turn off the hook". The Agent tool was still rejected on the relaunch: the context-mode `context_window_protection` block is still appended to Agent prompts. No builder ran. Next: confirm the hook is off, then relaunch items 2 and 3 (or Keno approves inline work).
+
+## Update 2026-12-05: inline jobs done (Keno: "I approve"). Nothing merged, pushed or live-applied.
+- feat/fan-exit-safety b7379ce: `release_on_exit()` helper in tui.py; tests/test_exit_safety.py (5). Negative gate: SIGHUP removed from EXIT_SIGNALS, SIGHUP tests FAIL; restored, PASS. Suite 179 OK.
+- feat/fan-targets 562e47b: `target_points()`, `k3power target <quiet_below_c> <full_at_c> [--header N] [--quiet-pwm P] [--dry-run]` through set_curve only; refuses pump and manual-mode headers; `unlock_status()` read-only (PL1, PL2, EPP, no_turbo), also in `status()`; base `unlock_status()` returns {}; root-script adds PL2 and no_turbo to the NEEDS KENO group rule (printed, never run); tests/test_targets.py (14); test_backend status key set updated. Suite 188 OK.
+- Limits: full_at_c max 79 (the last point is 255 at 80 C). Without --quiet-pwm the default is the header's current lowest point, so a curve below the role floor is refused, as intended.
+- Done since: TUI target and lock rows on feat/fan-targets 498cccb (7 tests; suite 195 OK). Left/right move quiet-below, [ ] move full-at, Enter confirms, then backend.target runs.
+- pty smoke done on feat/fan-targets 498cccb: TUI draws the target and unlock rows, exits 0 on q, fans stay in enable 5 (read-only).
+- Keno: "I approve all" (2026-12-05). Done since:
+  - Merge (local, not pushed): branch feat/k3power-integrated, worktree ~/k3power-wt-integrated, head fe320c0 = build/k3power-v0 + feat/fan-exit-safety + feat/fan-targets. Suite 200 OK.
+  - Live smoke, kenos-pc, fans 2 and 4: fan2 manual on at 81 OK; fan2 off clamped to case floor 51 (source 56 C is at or above the 55 C limit, so no 0); fan4 manual on at 95 OK; release put both back to enable 5; verify OK. The true off test still needs a source temp below 55 C.
+  - Unlock script: generated to ~/k3power-root.sh (17 lines), NOT run. /usr/bin/sudo lacks the setuid bit, so sudo fails here. Keno runs it in a terminal: sudo bash ~/k3power-root.sh
+  - Laptop install: code in ~/.local/share/k3power, new command ~/.local/bin/k3power. `k3power status --json` read-only OK. zenpower-auto.service untouched and active.
+  - Independent review: still blocked. Two edits of ~/.claude/settings.json (context-mode -> false) failed with EBUSY (file locked). Not forced.
+- Status: the goal is not met. The work is committed on two feature branches for review.
