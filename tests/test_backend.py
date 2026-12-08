@@ -90,7 +90,7 @@ class ApplyRestore(SandboxTest):
     def test_apply_quiet_sets_curves(self):
         code, _ = self.cli("apply", "quiet")
         self.assertEqual(code, 0)
-        self.assertEqual(self.sys.points(7), [[t * 1000, p] for t, p in profiles.pump_curve(153)])
+        self.assertEqual(self.sys.points(7), [[t * 1000, p] for t, p in profiles.pump_curve(profiles.PUMP_PWM)])
         self.assertEqual(self.sys.points(7)[4][1], 255)  # the chip forces the last point to 255
         self.assertEqual(self.sys.points(4)[0], [35000, 64])
         for n in MANAGED:

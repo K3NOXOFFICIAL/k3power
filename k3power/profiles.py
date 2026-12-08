@@ -16,20 +16,22 @@ def pump_curve(pwm):
     return [(t, pwm) for t in PUMP_TEMPS[:4]] + [(PUMP_TEMPS[4], 255)]
 
 
+PUMP_PWM = 255  # Keno 2026-12-08: the loop pump runs at 100 % at every temperature, in every profile
+
 PROFILES = {
     # case floor 115: the case fan on header 2 stalls between pwm 90 and 110 (live test 2026-12-03)
     "quiet": {"curves": {
-        "pump": pump_curve(153),
+        "pump": pump_curve(PUMP_PWM),
         "cpu": [(35, 64), (50, 90), (62, 140), (70, 205), (78, 255)],
         "case": [(35, 115), (50, 120), (62, 135), (70, 170), (78, 255)],
     }},
     "balanced": {"curves": {
-        "pump": pump_curve(191),
+        "pump": pump_curve(PUMP_PWM),
         "cpu": [(35, 89), (50, 115), (60, 165), (68, 215), (75, 255)],
         "case": [(35, 128), (50, 135), (60, 150), (68, 195), (75, 255)],
     }},
     "performance": {"curves": {
-        "pump": pump_curve(255),
+        "pump": pump_curve(PUMP_PWM),
         "cpu": [(35, 128), (50, 166), (60, 204), (68, 242), (72, 255)],
         "case": [(35, 140), (50, 150), (60, 180), (68, 230), (72, 255)],
     }},
