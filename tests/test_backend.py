@@ -38,11 +38,12 @@ class StatusAndDryRun(SandboxTest):
                 ["--sysfs", str(self.sys.root), "status", "--json"], io=self.io, gpu_reader=list)
         self.assertEqual(code, 0)
         st = json.loads(buf.getvalue())
-        self.assertEqual(set(st), {"host", "backend", "chip", "managed", "profile", "fans", "temps", "cpu", "unlock"})
+        self.assertEqual(set(st), {"host", "backend", "chip", "managed", "profile", "fans", "groups", "temps", "cpu",
+                               "unlock"})
         self.assertEqual(st["backend"], "pc_nct6798")
         self.assertEqual(len(st["fans"]), 7)
-        self.assertEqual(set(st["fans"][0]), {"n", "role", "aux", "rpm", "tach", "pwm", "enable", "mode",
-                                              "temp_sel", "source_label", "points"})
+        self.assertEqual(set(st["fans"][0]), {"n", "role", "aux", "group", "assigned", "rpm", "tach", "pwm", "enable",
+                                              "mode", "temp_sel", "source_label", "points"})
         self.assertEqual([f["aux"] for f in st["fans"]], [True, False, True, False, True, True, False])
         self.assertEqual([f["tach"] for f in st["fans"]], [False, True, False, True, False, False, True])
         fan7 = st["fans"][6]
